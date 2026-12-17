@@ -210,3 +210,28 @@ Run 1 of the `off` series built the derived cache cold (690 MB each); runs 2-3 a
 Target: total <= (one in-process footprint + 4 x thin-client footprint) x 1.2 = (322 + 18) x 1.2 =
 408 MB. Measured 349-350 MB: **met**, 3.7x below the warm in-process total (1285 MB). The idle-exit
 default (600 s) is reasoned, not measured.
+
+## Bulk relevance scoring
+
+`cargo bench --bench indexing -- score_all` times a query against a prebuilt
+import chain at 500, 1,000, and 2,000 files, not the cost of parsing or building
+the index. To check for a return of the per-file whole-index scan (#37) on an
+idle machine, compare the two endpoint medians:
+
+```sh
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+def median(n):
+    path = Path("target/criterion/score_all") / str(n) / "new/estimates.json"
+    return json.loads(path.read_text())["median"]["point_estimate"]
+
+ratio = median(2000) / median(500)
+assert ratio < 10, f"4x as many files took {ratio:.1f}x as long (quadratic: ~16x)"
+PY
+```
+
+The threshold leaves headroom above linear growth (~4x); it is a local
+regression check, not a timing-sensitive CI test. This fixture exercises inert
+scoring without embeddings or git history, not every component of a query.
