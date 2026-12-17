@@ -5,7 +5,7 @@ pub mod rrf;
 pub mod seed;
 pub mod signals;
 
-use crate::index::CodebaseIndex;
+use crate::index::{CodebaseIndex, IndexedFile};
 use std::collections::HashSet;
 
 /// A/B control for the D1 semantic upgrade (ADR-0184).
@@ -214,19 +214,21 @@ impl MultiSignalScorer {
         // Pass 1: compute the 7 raw per-file signal sets. Shared by both modes;
         // RRF needs the WHOLE population to assign per-signal ranks, so signals
         // are materialized before combining (unlike the inert per-file map).
-        let signal_sets: Vec<(String, [SignalResult; 7], usize)> = index
-            .files
-            .iter()
-            .map(|f| {
-                let (sigs, token_count) = self.compute_signals(
-                    query,
-                    &f.relative_path,
-                    index,
-                    query_embedding.as_deref(),
-                );
-                (f.relative_path.clone(), sigs, token_count)
-            })
-            .collect();
+        let signal_sets: Vec<(String, [SignalResult; 7], usize)> =
+            signals::files_with_incoming_imports(index)
+                .into_iter()
+                .map(|(f, incoming)| {
+                    let (sigs, token_count) = self.compute_signals(
+                        query,
+                        &f.relative_path,
+                        Some(f),
+                        signals::import_signal_for_file(f, incoming),
+                        index,
+                        query_embedding.as_deref(),
+                    );
+                    (f.relative_path.clone(), sigs, token_count)
+                })
+                .collect();
 
         // Pass 2: combine into a base score per mode.
         //   Inert  → weighted sum (byte-identical to pre-D1).
@@ -280,14 +282,15 @@ impl MultiSignalScorer {
         &self,
         query: &str,
         file_path: &str,
+        file: Option<&IndexedFile>,
+        import_sig: SignalResult,
         index: &CodebaseIndex,
         query_embedding: Option<&[f32]>,
     ) -> ([SignalResult; 7], usize) {
         let expanded = self.expanded_tokens.as_ref();
 
         let path_sig = signals::path_similarity(query, file_path);
-        let symbol_sig = signals::symbol_match(query, file_path, index, expanded);
-        let import_sig = signals::import_proximity(file_path, index);
+        let symbol_sig = signals::symbol_match_for_file(query, file, expanded);
         let tf_sig = signals::term_frequency(query, file_path, index, expanded);
         let recency_sig = signals::recency_boost_signal(file_path, index);
         let pr_sig = signals::pagerank_signal(file_path, &index.pagerank);
@@ -305,12 +308,7 @@ impl MultiSignalScorer {
             }
         };
 
-        let token_count = index
-            .files
-            .iter()
-            .find(|f| f.relative_path == file_path)
-            .map(|f| f.token_count)
-            .unwrap_or(0);
+        let token_count = file.map_or(0, |f| f.token_count);
 
         (
             [
@@ -411,7 +409,16 @@ impl MultiSignalScorer {
         query_embedding: Option<&[f32]>,
         ident_ranking: Option<&identifier::IdentifierRanking>,
     ) -> ScoredFile {
-        let (sigs, token_count) = self.compute_signals(query, file_path, index, query_embedding);
+        let file = index.files.iter().find(|f| f.relative_path == file_path);
+        let import = signals::import_proximity(file_path, index);
+        let (sigs, token_count) = self.compute_signals(
+            query,
+            file_path,
+            file.map(AsRef::as_ref),
+            import,
+            index,
+            query_embedding,
+        );
         let base = self.weighted_sum(&sigs);
         self.finalize(
             file_path.to_string(),
@@ -762,8 +769,14 @@ mod tests {
             .files
             .iter()
             .map(|f| {
-                let (sigs, _) =
-                    active.compute_signals("rate limit", &f.relative_path, &index, None);
+                let (sigs, _) = active.compute_signals(
+                    "rate limit",
+                    &f.relative_path,
+                    Some(f),
+                    signals::import_proximity(&f.relative_path, &index),
+                    &index,
+                    None,
+                );
                 let mut arr = [0.0; rrf::N_SIGNALS];
                 for (i, s) in sigs.iter().enumerate() {
                     arr[i] = s.score;

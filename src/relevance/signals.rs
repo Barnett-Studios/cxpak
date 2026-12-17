@@ -1,4 +1,4 @@
-use crate::index::CodebaseIndex;
+use crate::index::{CodebaseIndex, IndexedFile};
 use crate::relevance::SignalResult;
 use std::collections::{HashMap, HashSet};
 
@@ -67,7 +67,16 @@ pub fn symbol_match(
     index: &CodebaseIndex,
     expanded_tokens: Option<&HashSet<String>>,
 ) -> SignalResult {
-    let file = match index.files.iter().find(|f| f.relative_path == file_path) {
+    let file = index.files.iter().find(|f| f.relative_path == file_path);
+    symbol_match_for_file(query, file.map(AsRef::as_ref), expanded_tokens)
+}
+
+pub(super) fn symbol_match_for_file(
+    query: &str,
+    file: Option<&IndexedFile>,
+    expanded_tokens: Option<&HashSet<String>>,
+) -> SignalResult {
+    let file = match file {
         Some(f) => f,
         None => {
             return SignalResult {
@@ -159,44 +168,91 @@ pub fn import_proximity(file_path: &str, index: &CodebaseIndex) -> SignalResult 
         }
     };
 
-    // Count outgoing imports from this file
-    let outgoing = file
-        .parse_result
-        .as_ref()
-        .map(|pr| pr.imports.len())
-        .unwrap_or(0);
-
-    // Count incoming imports (other files importing things from this file)
+    let stem = import_stem(file_path);
     let incoming = index
         .files
         .iter()
-        .filter(|f| f.relative_path != file_path)
-        .filter(|f| {
-            f.parse_result.as_ref().is_some_and(|pr| {
-                pr.imports.iter().any(|imp| {
-                    // Check if import source references this file's path.
-                    // Split source into segments and match against the file stem
-                    // to avoid false positives (e.g. "config" matching "reconfigure").
-                    let path_stem = file_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(file_path)
-                        .split('.')
-                        .next()
-                        .unwrap_or("")
-                        .to_lowercase();
-                    if path_stem.len() < 2 {
-                        return false;
-                    }
-                    let source_lower = imp.source.to_lowercase();
-                    source_lower
-                        .split([':', '/', '.', '\\'])
-                        .any(|segment| segment == path_stem)
+        .filter(|other| {
+            other.relative_path != file_path
+                && stem.len() >= 2
+                && other.parse_result.as_ref().is_some_and(|pr| {
+                    pr.imports.iter().any(|imp| {
+                        imp.source
+                            .to_lowercase()
+                            .split(IMPORT_SEPARATORS)
+                            .any(|s| s == stem)
+                    })
                 })
-            })
         })
         .count();
+    import_signal_for_file(file, incoming)
+}
 
+const IMPORT_SEPARATORS: [char; 4] = [':', '/', '.', '\\'];
+
+fn import_stem(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+/// Reverse the import lookup once per scoring pass. Only stems of indexed files
+/// can match. Count each importing file once per stem, not once per statement.
+pub(super) fn files_with_incoming_imports(index: &CodebaseIndex) -> Vec<(&IndexedFile, usize)> {
+    let stems: Vec<_> = index
+        .files
+        .iter()
+        .map(|f| import_stem(&f.relative_path))
+        .collect();
+    // The last importing file acts as a stamp, avoiding a set per importer.
+    let mut counts: HashMap<&str, (usize, Option<usize>)> = stems
+        .iter()
+        .filter(|stem| stem.len() >= 2)
+        .map(|stem| (stem.as_str(), (0, None)))
+        .collect();
+    // Distinct filesystem paths can normalize to the same relative path. Match
+    // the single-file lookup's first row and exclude *all* same-path importers.
+    let mut paths: HashMap<&str, (&IndexedFile, usize)> = HashMap::new();
+    for (i, file) in index.files.iter().enumerate() {
+        let (_, own_importers) = paths.entry(&file.relative_path).or_insert((file, 0));
+        let Some(parsed) = &file.parse_result else {
+            continue;
+        };
+        for import in &parsed.imports {
+            let source = import.source.to_lowercase();
+            for segment in source.split(IMPORT_SEPARATORS) {
+                if let Some((count, last_source)) = counts.get_mut(segment) {
+                    if *last_source != Some(i) {
+                        *count += 1;
+                        *last_source = Some(i);
+                        if segment == stems[i] {
+                            *own_importers += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    index
+        .files
+        .iter()
+        .zip(&stems)
+        .map(|(file, stem)| {
+            let (first, own_importers) = paths[file.relative_path.as_str()];
+            let incoming = counts
+                .get(stem.as_str())
+                .map_or(0, |(count, _)| count - own_importers);
+            (first, incoming)
+        })
+        .collect()
+}
+
+pub(super) fn import_signal_for_file(file: &IndexedFile, incoming: usize) -> SignalResult {
+    let outgoing = file.parse_result.as_ref().map_or(0, |pr| pr.imports.len());
     let connections = outgoing + incoming;
 
     // Scale: 0.0 (no connections) to 1.0 (10+ connections), capped at 10.
@@ -716,6 +772,60 @@ mod tests {
     }
 
     // --- import_proximity segment matching ---
+
+    #[test]
+    fn batch_import_counts_agree_with_single_file_scoring() {
+        let mut index = CodebaseIndex::empty();
+        let files: &[(&str, Option<&[&str]>)] = &[
+            (
+                "src/Config.test.rs",
+                Some(&["CONFIG", "crate::config::config"]),
+            ),
+            ("other/config.rs", None),
+            (
+                "client.rs",
+                Some(&["pkg.CONFIG", "src/config", r"pkg\CONFIG", "Ä", "a"]),
+            ),
+            ("reconfigure.rs", Some(&["reconfigure"])),
+            ("a.rs", None),
+            ("ä.rs", None),
+        ];
+        for &(path, imports) in files {
+            index.files.push(std::sync::Arc::new(IndexedFile {
+                relative_path: path.into(),
+                parse_result: imports.map(|items| ParseResult {
+                    imports: items
+                        .iter()
+                        .map(|source| Import {
+                            source: (*source).into(),
+                            names: vec![],
+                        })
+                        .collect(),
+                    symbols: vec![],
+                    exports: vec![],
+                }),
+                language: None,
+                size_bytes: 0,
+                token_count: 0,
+                content: String::new(),
+                mtime_ns: None,
+            }));
+        }
+        // A second normalized path with distinct imports and token count.
+        let mut duplicate = index.files[0].as_ref().clone();
+        duplicate.parse_result.as_mut().unwrap().imports.truncate(1);
+        duplicate.token_count = 99;
+        index.files.push(std::sync::Arc::new(duplicate));
+        let inputs = files_with_incoming_imports(&index);
+        let counts: Vec<_> = inputs.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, [1, 3, 0, 0, 0, 1, 1]);
+        assert!(std::ptr::eq(inputs[0].0, inputs.last().unwrap().0));
+        for (file, count) in inputs {
+            let single = import_proximity(&file.relative_path, &index);
+            let bulk = import_signal_for_file(file, count);
+            assert_eq!((bulk.score, bulk.detail), (single.score, single.detail));
+        }
+    }
 
     #[test]
     fn test_import_proximity_segment_match() {
