@@ -36,8 +36,8 @@ cxpak indexes your codebase using tree-sitter across 44 languages, builds a type
 ## Install
 
 ```bash
-brew tap Barnett-Studios/tap && brew install cxpak   # macOS/Linux
-cargo install cxpak                                   # any platform, incl. Windows
+brew install Barnett-Studios/tap/cxpak   # macOS/Linux
+cargo install cxpak                      # any platform, incl. Windows
 ```
 
 On Windows, `cargo install cxpak` works, or download the prebuilt
