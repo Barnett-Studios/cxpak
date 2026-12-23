@@ -139,6 +139,7 @@ pub struct FileChange {
 /// Extract changed files and their diffs.
 /// If `git_ref` is None, diffs working tree against HEAD.
 /// If `git_ref` is Some, diffs that ref's tree against HEAD's tree.
+/// Credential files are left out, under either name of a rename.
 pub fn extract_changes(
     repo_path: &Path,
     git_ref: Option<&str>,
@@ -148,7 +149,7 @@ pub fn extract_changes(
     let head_commit = repo.head()?.peel_to_commit()?;
     let head_tree = head_commit.tree()?;
 
-    let diff = match git_ref {
+    let mut diff = match git_ref {
         Some(refname) => {
             let obj = repo.revparse_single(refname)?;
             let ref_commit = obj.peel_to_commit()?;
@@ -193,9 +194,12 @@ pub fn extract_changes(
         true
     })?;
 
+    let root = repo.workdir().unwrap_or(repo_path);
+    let withheld = crate::scanner::credential_paths_in_diff(root, &mut diff)?;
+
     let mut changes: Vec<FileChange> = diff_map
         .into_iter()
-        .filter(|(_, text)| !text.is_empty())
+        .filter(|(path, text)| !text.is_empty() && !withheld.contains(path))
         .map(|(path, diff_text)| FileChange { path, diff_text })
         .collect();
 
@@ -636,7 +640,13 @@ pub(crate) fn build_review_bundle(
 
     // Headline feature: what SHOULD have changed but didn't. Reuses the test_map
     // built above and the index's mined co-change edges (live on the run path).
-    let omissions = detect_omissions(&changed_paths, &index.co_changes, &test_map);
+    let mut omissions = detect_omissions(&changed_paths, &index.co_changes, &test_map);
+    // A credential file is never in `changed_paths`, so it cannot be reported as absent from it.
+    let credentials =
+        crate::scanner::build_credential_matcher(repo_path).map_err(|e| e.to_string())?;
+    omissions.retain(|o| {
+        !crate::scanner::is_credential_match(&credentials, &repo_path.join(&o.expected_file))
+    });
 
     Ok(ReviewBundle {
         changed_paths,
