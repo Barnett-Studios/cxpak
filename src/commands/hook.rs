@@ -1242,7 +1242,6 @@ mod tests {
                 git2::ConfigLevel::System,
                 git2::ConfigLevel::XDG,
                 git2::ConfigLevel::Global,
-                git2::ConfigLevel::ProgramData,
             ] {
                 // SAFETY: libgit2 requires this be called before other threads use it. The
                 // `Once` runs on whichever test thread arrives first, and every test that
