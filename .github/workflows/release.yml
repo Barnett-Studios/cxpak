@@ -128,6 +128,9 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the GitHub Release
+      id-token: write   # cosign keyless signing via GitHub OIDC
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
 
@@ -136,6 +139,19 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      # Every archive is signed and verified before anything is uploaded (ADR-0216).
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Checksum and sign the release archives
+        run: |
+          ci/sign-release.sh artifacts \
+            cxpak-x86_64-unknown-linux-gnu.tar.gz \
+            cxpak-aarch64-unknown-linux-gnu.tar.gz \
+            cxpak-x86_64-apple-darwin.tar.gz \
+            cxpak-aarch64-apple-darwin.tar.gz \
+            cxpak-x86_64-pc-windows-msvc.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe  # v2.6.1
