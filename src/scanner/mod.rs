@@ -1,5 +1,6 @@
 pub mod defaults;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,39 @@ pub fn is_credential_match(matcher: &Gitignore, path: &Path) -> bool {
         || path
             .canonicalize()
             .is_ok_and(|real| is_credential_name(matcher, &real))
+}
+
+/// Paths, relative to `root`, that `diff` must not show: both names of a change whose old or new
+/// name is credential material. May rewrite `diff` to detect renames: read its content first.
+pub fn credential_paths_in_diff(
+    root: &Path,
+    diff: &mut git2::Diff<'_>,
+) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+    let matcher = build_credential_matcher(root)?;
+    let is_secret = |delta: &git2::DiffDelta<'_>| {
+        [delta.old_file().path(), delta.new_file().path()]
+            .into_iter()
+            .flatten()
+            .any(|name| is_credential_match(&matcher, &root.join(name)))
+    };
+    let mut withheld = HashSet::new();
+    if !diff.deltas().any(|delta| is_secret(&delta)) {
+        return Ok(withheld);
+    }
+    // Every source is compared: the default limit leaves renames undetected in a large diff.
+    diff.find_similar(Some(
+        git2::DiffFindOptions::new()
+            .renames(true)
+            .break_rewrites(true)
+            .renames_from_rewrites(true)
+            .rename_limit(usize::MAX),
+    ))?;
+    for delta in diff.deltas().filter(is_secret) {
+        let names = [delta.old_file().path(), delta.new_file().path()];
+        let names = names.into_iter().flatten();
+        withheld.extend(names.map(|name| name.to_string_lossy().into_owned()));
+    }
+    Ok(withheld)
 }
 
 fn is_credential_name(matcher: &Gitignore, path: &Path) -> bool {
