@@ -13,6 +13,9 @@ use std::path::Path;
 use std::process::Command;
 
 /// Run `git` in `dir` with a throwaway identity (never writes user config).
+///
+/// The installed post-commit hook calls whichever `cxpak` is on `PATH`, so it is switched
+/// off here: these tests must not depend on what the machine has installed.
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
     let mut full = vec![
         "-c",
@@ -25,6 +28,7 @@ fn git(dir: &Path, args: &[&str]) -> std::process::Output {
     full.extend_from_slice(args);
     Command::new("git")
         .current_dir(dir)
+        .env("CXPAK_NO_HOOK", "1")
         .args(&full)
         .output()
         .expect("git invocation failed")
