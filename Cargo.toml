@@ -27,7 +27,7 @@ tree-sitter-go = { version = "0.23", optional = true }
 tree-sitter-c = { version = "0.24", optional = true }
 tree-sitter-cpp = { version = "0.23", optional = true }
 tiktoken-rs = "0.6"
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -97,7 +97,7 @@ toml = { version = "0.8", optional = true }
 resvg = { version = "0.48", optional = true }
 petgraph = { version = "0.6", optional = true }
 thiserror = { version = "2", optional = true }
-wasmtime = { version = "49.0.4", optional = true }
+wasmtime = { version = "48.0.12", optional = true }
 # Live DB introspection (feature `data-introspect`, off by default).  All TLS is
 # rustls — NO native-tls/openssl anywhere in the tree (ADR-0163, ADR-0173).
 tokio-postgres = { version = "0.7", optional = true }
@@ -272,6 +272,12 @@ incremental = true
 split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
+debug = false
+
+# cxpak hashes its own executable to identify a build. Unoptimised, that takes longer than
+# the shared server is given to start on machines where sha2 has no hardware path.
+[profile.dev.package.sha2]
+opt-level = 3
 debug = false
 
 # Tests inherit profile.dev settings; explicit declaration here documents the
