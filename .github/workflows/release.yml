@@ -137,6 +137,7 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
+          pattern: cxpak-*
           path: artifacts
           merge-multiple: true
 
@@ -161,7 +162,7 @@ jobs:
           files: artifacts/*
 
   docker:
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -177,6 +178,7 @@ jobs:
       - name: Download Linux artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
+          pattern: cxpak-*
           path: artifacts
           merge-multiple: true
 
@@ -203,7 +205,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       # COPY-only Dockerfile.dist needs no QEMU: buildx assembles the manifest
       # from the prebuilt per-arch binaries.
@@ -229,7 +231,7 @@ jobs:
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
   publish:
-    needs: build
+    needs: release
     if: ${{ !contains(github.ref_name, '-') }}   # skip crates.io on prerelease tags
     runs-on: ubuntu-latest
     steps:
@@ -247,6 +249,7 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
+          pattern: cxpak-*
           path: artifacts
           merge-multiple: true
 
