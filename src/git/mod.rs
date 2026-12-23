@@ -94,13 +94,27 @@ pub(crate) fn working_tree_clean(repo: &git2::Repository) -> bool {
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(false)
         .include_ignored(false)
-        .exclude_submodules(true);
+        .exclude_submodules(true)
+        .update_index(false);
     match repo.statuses(Some(&mut opts)) {
         // With untracked + ignored excluded, any remaining entry is a tracked
         // modification/staged/deleted change → the tree differs from HEAD.
         Ok(statuses) => statuses.iter().all(|entry| entry.status().is_empty()),
         Err(_) => false,
     }
+}
+
+/// Diff `tree` against the index and the working tree without writing `.git/index`.
+///
+/// libgit2 refreshes the index during such a diff unless told not to. Reading a repository
+/// must not take `index.lock` from a `git` command running beside it.
+pub(crate) fn diff_to_workdir<'r>(
+    repo: &'r git2::Repository,
+    tree: Option<&git2::Tree<'_>>,
+) -> Result<git2::Diff<'r>, git2::Error> {
+    let mut opts = git2::DiffOptions::new();
+    opts.update_index(false);
+    repo.diff_tree_to_workdir_with_index(tree, Some(&mut opts))
 }
 
 /// Extract git context from the repository at `repo_path`.
@@ -249,6 +263,60 @@ mod tests {
 
         repo.commit(Some("HEAD"), sig, sig, message, &tree, &parent_refs)
             .unwrap()
+    }
+
+    /// A repository whose only file has a stale timestamp in the index: any operation that is
+    /// allowed to refresh the index will rewrite it.
+    fn repo_with_stale_index() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        make_commit(&repo, &sig, "init", &[("a.rs", "fn a() {}\n")], None);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("a.rs"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        dir
+    }
+
+    fn assert_index_untouched(operation: &str, run: impl FnOnce(&Path)) {
+        let dir = repo_with_stale_index();
+        let index = dir.path().join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        run(dir.path());
+        assert!(
+            before == std::fs::read(&index).unwrap(),
+            "{operation} rewrote .git/index"
+        );
+    }
+
+    #[test]
+    fn the_clean_check_does_not_write_the_index() {
+        assert_index_untouched("working_tree_clean", |path| {
+            assert!(working_tree_clean(&git2::Repository::open(path).unwrap()));
+        });
+    }
+
+    #[test]
+    fn extracting_changes_does_not_write_the_index() {
+        assert_index_untouched("extract_changes", |path| {
+            assert!(crate::commands::diff::extract_changes(path, None)
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn changed_lines_do_not_write_the_index() {
+        assert_index_untouched("get_changed_lines", |path| {
+            assert!(
+                crate::conventions::verify::get_changed_lines(path, None, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
     }
 
     #[test]

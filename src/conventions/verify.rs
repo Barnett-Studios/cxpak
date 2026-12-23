@@ -81,7 +81,7 @@ pub fn get_changed_lines(
     } else {
         // Uncommitted changes vs HEAD
         let head = repo.head().ok().and_then(|r| r.peel_to_tree().ok());
-        repo.diff_tree_to_workdir_with_index(head.as_ref(), None)
+        crate::git::diff_to_workdir(&repo, head.as_ref())
             .map_err(|e| format!("Diff failed: {e}"))?
     };
 

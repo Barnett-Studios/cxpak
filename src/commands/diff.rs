@@ -155,7 +155,7 @@ pub fn extract_changes(
             let ref_tree = ref_commit.tree()?;
             repo.diff_tree_to_tree(Some(&ref_tree), Some(&head_tree), None)?
         }
-        None => repo.diff_tree_to_workdir_with_index(Some(&head_tree), None)?,
+        None => git::diff_to_workdir(&repo, Some(&head_tree))?,
     };
 
     // `Diff::print` uses a single callback that receives every line event.
