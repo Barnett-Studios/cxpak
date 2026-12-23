@@ -5,6 +5,9 @@ setup() {
     ENSURE_CXPAK="${SCRIPT_DIR}/../lib/ensure-cxpak"
     TEST_TMP="$(mktemp -d)"
 
+    # The fixture repository must not depend on the git config of whoever runs this.
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+
     # Create a minimal git repo with a Rust file
     cd "${TEST_TMP}"
     git init -q
