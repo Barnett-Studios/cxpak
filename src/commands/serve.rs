@@ -4844,11 +4844,18 @@ fn dispatch_capability_op(
                 })
                 .collect();
 
-            let result = json!({
-                "edges": filtered,
-                "unresolved": cg.unresolved,
-                "total_edges": cg.edges.len(),
-            });
+            // Serialized from borrows: a `Value` of every edge costs several times the text.
+            #[derive(serde::Serialize)]
+            struct CallGraphResult<'a> {
+                edges: Vec<&'a crate::intelligence::call_graph::CallEdge>,
+                total_edges: usize,
+                unresolved: &'a [crate::intelligence::call_graph::UnresolvedCall],
+            }
+            let result = CallGraphResult {
+                edges: filtered,
+                total_edges: cg.edges.len(),
+                unresolved: &cg.unresolved,
+            };
             mcp_tool_result(
                 id,
                 &serde_json::to_string_pretty(&result).unwrap_or_default(),
