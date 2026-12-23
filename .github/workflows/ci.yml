@@ -82,6 +82,13 @@ jobs:
           fi
           echo "default tree is rmcp-free; --features client pulls it in"
       - run: cargo test --verbose --features client
+      # The plugin's shell suite, against the cxpak this commit builds: `ensure-cxpak`
+      # takes the first compatible binary on PATH.
+      - name: plugin shell tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy bats
+          cargo build
+          PATH="$PWD/target/debug:$PATH" bats plugin/tests
 
   bench:
     # Recall-regression gate (ADR-0172). Two layers:
