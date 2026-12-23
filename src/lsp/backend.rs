@@ -361,6 +361,17 @@ impl LanguageServer for CxpakLspBackend {
         let line_idx = position.line as usize;
         let char_idx = position.character as usize;
 
+        let path = uri.to_file_path().ok();
+
+        // Judged before any content source, because an open buffer need not be on disk.
+        if let Some(path) = &path {
+            let credentials = crate::scanner::build_credential_matcher(&self.path)
+                .map_err(|_| tower_lsp::jsonrpc::Error::internal_error())?;
+            if crate::scanner::is_credential_match(&credentials, path) {
+                return Ok(None);
+            }
+        }
+
         let index = self.snapshot()?;
 
         // Locate the file via the shared path-bounded resolver so a URI like
@@ -382,10 +393,15 @@ impl LanguageServer for CxpakLspBackend {
             match file {
                 Some(f) => f.content.clone(),
                 None => {
-                    // Fall back to reading from disk when the file isn't indexed yet.
-                    let path_opt = super::methods::uri_to_rel_path(uri, &self.path)
-                        .map(|rel| self.path.join(rel));
-                    match path_opt.and_then(|p| std::fs::read_to_string(p).ok()) {
+                    // Not indexed: read it from disk only if a scan would list it.
+                    let on_disk = path
+                        .and_then(|p| {
+                            crate::scanner::Scanner::new(&self.path)
+                                .ok()?
+                                .scannable_path(&p)
+                        })
+                        .and_then(|p| std::fs::read_to_string(p).ok());
+                    match on_disk {
                         Some(c) => c,
                         None => return Ok(None),
                     }

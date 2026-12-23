@@ -601,7 +601,14 @@ pub fn handle_custom_method(
                 .min(1_048_576) as usize;
             let git_ref = validate_git_ref(params.get("ref").and_then(|v| v.as_str()))?;
             match crate::commands::diff::extract_changes(repo_root, git_ref) {
-                Ok(changes) => {
+                Ok(mut changes) => {
+                    let credentials =
+                        crate::scanner::build_credential_matcher(repo_root).map_err(|e| {
+                            LspMethodError::Internal(format!("credential rules failed: {e}"))
+                        })?;
+                    changes.retain(|c| {
+                        !crate::scanner::is_credential_match(&credentials, &repo_root.join(&c.path))
+                    });
                     let total_changed = changes.len();
                     let truncated_files = total_changed > max_files;
                     let mut entries: Vec<serde_json::Value> = Vec::new();

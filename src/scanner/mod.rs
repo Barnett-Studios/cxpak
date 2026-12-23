@@ -33,12 +33,23 @@ pub fn build_credential_matcher(root: &Path) -> Result<Gitignore, ignore::Error>
 /// [`build_credential_matcher`])? Checked by basename only — see that function's doc for
 /// why a directory must never reach this check.
 ///
+/// Both the basename of `path` and the basename of the file it resolves to are judged, so a
+/// symlink or a differently-cased spelling of a credential file is credential material too.
+/// A relative `path` resolves against the current directory.
+///
 /// A recognised source extension (`detect_language(path).is_some()`) exempts ONLY a
 /// suffix-glob match (the `id_*_*` family — gitignore glob has no "stop before a dot"
 /// token, so `id_rsa_*` also matches every `id_rsa_*.{rs,go,...}` real source file). An
 /// EXACT filename match (`credentials.json`, `kubeconfig`, …) is never exempted this way:
 /// the whole name is deliberate, not a coincidental prefix collision.
 pub fn is_credential_match(matcher: &Gitignore, path: &Path) -> bool {
+    is_credential_name(matcher, path)
+        || path
+            .canonicalize()
+            .is_ok_and(|real| is_credential_name(matcher, &real))
+}
+
+fn is_credential_name(matcher: &Gitignore, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -116,6 +127,29 @@ impl Scanner {
 
     /// Walk the repository and return all matching files, sorted by relative path.
     pub fn scan(&self) -> Result<Vec<ScannedFile>, ScanError> {
+        self.walk(|_| true)
+    }
+
+    /// The path to read in place of `path`: the file it resolves to, when [`Scanner::scan`]
+    /// would list that file. `None` when the file is excluded, missing or outside the root.
+    pub fn scannable_path(&self, path: &Path) -> Option<PathBuf> {
+        let real = path.canonicalize().ok()?;
+        let wanted = self
+            .root
+            .join(real.strip_prefix(self.root.canonicalize().ok()?).ok()?);
+        let target = wanted.clone();
+        let files = self.walk(move |entry| target.starts_with(entry)).ok()?;
+        files
+            .iter()
+            .any(|f| f.absolute_path == wanted)
+            .then_some(wanted)
+    }
+
+    /// [`Scanner::scan`], descending only into the entries `enter` accepts.
+    fn walk(
+        &self,
+        enter: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<ScannedFile>, ScanError> {
         // Build override rules that exclude built-in patterns.
         // The `ignore` crate treats overrides as *include* rules; prefixing with `!`
         // makes them negative (i.e. "exclude these").
@@ -156,7 +190,8 @@ impl Scanner {
             // first: `.env` used to be excluded incidentally, by being hidden, and
             // this line is what removed that accident. See BUILTIN_IGNORES.
             .hidden(false)
-            .overrides(overrides);
+            .overrides(overrides)
+            .filter_entry(move |entry| enter(entry.path()));
 
         // Load .cxpakignore if present.
         let cxpak_ignore = self.root.join(".cxpakignore");
