@@ -44,6 +44,10 @@ This required first fixing `RouteEndpoint.handler` to extract real handler names
 ### Neutral
 - `RouteEndpoint.handler` real-name extraction (12 frameworks) was made a prerequisite task and is reused by data-flow security-boundary tagging in v1.5.0.
 
+## Amendment (#111)
+
+The secret patterns are no longer the five typed regexes listed above: private-key blocks are a sixth type and the assignment shapes are wider. ADR-0117's amendment states the current set.
+
 ## Revisit if
 - False-positive/negative rates warrant a real SAST integration.
 - The auth-proximity heuristic proves too coarse for common frameworks.

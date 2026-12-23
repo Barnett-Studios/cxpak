@@ -44,6 +44,14 @@ Unprotected-endpoint detection requires the v1.3.0 work that fixed `detect_route
 ### Neutral
 - Curated exclusion list (tests, `.env.example`, docs, lock files) deliberately trades some recall for precision.
 
+## Amendment (#111) — private-key blocks, and keywords inside an identifier
+
+The set gains one per-type pattern, `private_key`: a PEM `BEGIN ... PRIVATE KEY` header followed by at least 12 base64 characters. A header with no key material after it (a parser constant, a template) is not reported. Public keys and certificates do not match.
+
+The assignment keywords (`password`, `secret`, `api_key`, `token`) count wherever a word of the identifier ends in one, including quoted JSON/YAML keys and the `apiKey` and `api-key` spellings. An identifier whose last word describes a secret (`secret_name`, `passwordResetUrl`, `token_count`) is not reported. For every shape other than an unquoted identifier ending in the keyword, the value must also contain no whitespace and must not read as a name (`auth_token`, `accessToken`, `AWS_SECRET_ACCESS_KEY`). A value that is only an interpolation, a mask or a `your_` stand-in is not reported for any shape.
+
+There is still no entropy matching. Not detected: unquoted values, declarations with a type annotation, Go's `:=`, a keyword glued to a following lowercase word (`secretkey`), plurals (`secrets_prod`) and PGP armor.
+
 ## Revisit if
 - Per-type regexes miss too many real secrets and entropy matching is reconsidered.
 - Auth-chain reachability proves unreliable across frameworks.
