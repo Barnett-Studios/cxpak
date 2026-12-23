@@ -16,8 +16,7 @@ cxpak is installed automatically via Homebrew or cargo if not on PATH. To instal
 
 ```bash
 # Via Homebrew
-brew tap Barnett-Studios/tap
-brew install cxpak
+brew install Barnett-Studios/tap/cxpak
 
 # Via cargo
 cargo install cxpak

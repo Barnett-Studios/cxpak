@@ -228,3 +228,41 @@ SH
     [ "$status" -eq 0 ]
     [[ "$output" == *"${TEST_TMP}/bin/cxpak"* ]]
 }
+
+# A brew that treats Barnett-Studios/tap as untrusted, as Homebrew does by default
+# from 6.0.0: a short name is refused, a full name is installed. $1 is the version
+# already installed, empty for none.
+fake_brew() {
+    mkdir -p "${TEST_TMP}/bin" "${TEST_TMP}/prefix/bin"
+    if [ -n "$1" ]; then fake_cxpak "${TEST_TMP}/prefix/bin/cxpak" "$1"; fi
+    cat > "${TEST_TMP}/bin/brew" << SH
+#!/bin/sh
+cxpak="${TEST_TMP}/prefix/bin/cxpak"
+case "\$1" in
+    --prefix) echo "${TEST_TMP}/prefix"; exit 0 ;;
+    install | upgrade) ;;
+    *) exit 0 ;;
+esac
+[ "\$2" = "Barnett-Studios/tap/cxpak" ] || { echo "Error: untrusted tap" >&2; exit 1; }
+[ "\$1" = install ] || [ -x "\$cxpak" ] || { echo "Error: not installed" >&2; exit 1; }
+printf '#!/bin/sh\necho "cxpak %s"\n' "${REQ}" > "\$cxpak"
+chmod +x "\$cxpak"
+SH
+    chmod +x "${TEST_TMP}/bin/brew"
+}
+
+@test "installs through brew when the tap is not trusted" {
+    fake_brew ""
+
+    PATH="${TEST_TMP}/bin:/usr/bin:/bin" run "${ENSURE_CXPAK}"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"${TEST_TMP}/prefix/bin/cxpak"* ]]
+}
+
+@test "upgrades an old brew install when the tap is not trusted" {
+    fake_brew "${OLDER}"
+
+    PATH="${TEST_TMP}/bin:/usr/bin:/bin" run "${ENSURE_CXPAK}"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"${TEST_TMP}/prefix/bin/cxpak"* ]]
+}
