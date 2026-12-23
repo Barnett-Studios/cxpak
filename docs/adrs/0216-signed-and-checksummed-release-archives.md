@@ -30,6 +30,9 @@ Option A. The release job signs each archive with keyless cosign, verifies each 
 repository's release workflow identity, and uploads nothing unless every archive passes.
 `SHA256SUMS` is unsigned and serves as an integrity check only.
 
+The crate and the container image are published only after the release job succeeds, so a version whose
+archives cannot be signed ships nowhere. A failed job is retried with "Re-run failed jobs".
+
 ## Consequences
 
 ### Positive
