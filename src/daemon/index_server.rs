@@ -212,6 +212,9 @@ fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// Longest accepted limit for one request: seven days.
+const MAX_REQUEST_LIMIT_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// The limit for one forwarded request, and a warning when `value` is not a usable one.
 fn request_limit(value: Option<std::ffi::OsString>) -> (Duration, Option<String>) {
     let default = Timeouts::default().request;
@@ -219,7 +222,14 @@ fn request_limit(value: Option<std::ffi::OsString>) -> (Duration, Option<String>
         return (default, None);
     };
     match value.to_str().and_then(|v| v.parse::<u64>().ok()) {
-        Some(secs) if secs > 0 => (Duration::from_secs(secs), None),
+        Some(secs @ 1..=MAX_REQUEST_LIMIT_SECS) => (Duration::from_secs(secs), None),
+        Some(secs) if secs > 0 => (
+            Duration::from_secs(MAX_REQUEST_LIMIT_SECS),
+            Some(format!(
+                "cxpak: {ENV_REQUEST_TIMEOUT_SECS} is at most {MAX_REQUEST_LIMIT_SECS} seconds; \
+                 using that instead of {secs}"
+            )),
+        ),
         _ => (
             default,
             Some(format!(
@@ -667,7 +677,16 @@ mod tests {
             request_limit(Some("90".into())),
             (Duration::from_secs(90), None)
         );
-        for bad in ["0", "-1", "", "30m", "1.5"] {
+        let week = Duration::from_secs(604_800);
+        assert_eq!(request_limit(Some("604800".into())), (week, None));
+        for huge in ["604801", "18446744073709551615"] {
+            let (limit, warning) = request_limit(Some(huge.into()));
+            assert_eq!(limit, week, "{huge}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {huge}"));
+            assert!(warning.contains(ENV_REQUEST_TIMEOUT_SECS), "{warning}");
+            assert!(warning.contains("604800"), "{warning}");
+        }
+        for bad in ["0", "-1", "", "30m", "1.5", "18446744073709551616"] {
             let (limit, warning) = request_limit(Some(bad.into()));
             assert_eq!(limit, thirty_minutes, "{bad:?}");
             let warning = warning.unwrap_or_else(|| panic!("no warning for {bad:?}"));

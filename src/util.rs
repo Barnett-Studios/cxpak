@@ -6,11 +6,28 @@ pub const MAX_LIST_BYTES: usize = 128 * 1024;
 /// How to narrow a cut call graph.
 pub const CALL_GRAPH_HINT: &str = "narrow with `target`, `depth`, `focus` or `workspace`";
 
-/// How many leading `items` serialize into [`MAX_LIST_BYTES`].
+/// How many leading `items` serialize into [`MAX_LIST_BYTES`] as compact JSON.
 pub fn items_within_cap<T: serde::Serialize>(items: &[T]) -> serde_json::Result<usize> {
+    leading_within_cap(items, |item| Ok(serde_json::to_vec(item)?.len() + 1))
+}
+
+/// [`items_within_cap`] for a list sent pretty-printed as a field of the top-level object.
+pub fn pretty_items_within_cap<T: serde::Serialize>(items: &[T]) -> serde_json::Result<usize> {
+    leading_within_cap(items, |item| {
+        let text = serde_json::to_vec_pretty(item)?;
+        // Every line gains four spaces of indentation, and the item a comma and a newline.
+        let lines = text.iter().filter(|&&b| b == b'\n').count() + 1;
+        Ok(text.len() + 4 * lines + 2)
+    })
+}
+
+fn leading_within_cap<T>(
+    items: &[T],
+    sent_size: impl Fn(&T) -> serde_json::Result<usize>,
+) -> serde_json::Result<usize> {
     let mut bytes = 0;
     for (kept, item) in items.iter().enumerate() {
-        bytes += serde_json::to_vec(item)?.len() + 1;
+        bytes += sent_size(item)?;
         if bytes > MAX_LIST_BYTES {
             return Ok(kept);
         }

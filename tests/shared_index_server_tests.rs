@@ -605,3 +605,39 @@ fn over_cap_connection_is_dropped_on_the_accept_thread() {
         "expected an immediate close, got {err}"
     );
 }
+
+#[test]
+fn ping_is_answered_during_a_call_and_end_of_input_waits_for_it() {
+    let sb = Sandbox::new();
+    fake_server(&sb, |stream| {
+        let _ = read_frame(stream);
+        let _ = write_frame(stream, br#"{"ok":true}"#);
+        let _ = read_frame(stream);
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    let mut cmd = sb.command("on");
+    cmd.env("CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS", "3");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"cxpak_graph","arguments":{{"op":"call_graph"}}}}}}"#
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+    drop(stdin);
+    let replies: Vec<Value> = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["id"], 2, "{replies:?}");
+    assert_eq!(replies[1]["id"], 1);
+    assert_eq!(replies[1]["result"]["isError"], true);
+}

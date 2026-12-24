@@ -1398,7 +1398,7 @@ async fn v1_call_graph_handler(
     if kept < filtered.len() {
         reply["truncated"] = true.into();
         reply["omitted"] = (filtered.len() - kept).into();
-        reply["hint"] = "narrow with `target` or `focus`".into();
+        reply["hint"] = crate::util::CALL_GRAPH_HINT.into();
     }
     Ok(axum::Json(reply))
 }
@@ -2355,7 +2355,10 @@ async fn risks_handler(
 
 // --- v1.3.0 MCP endpoints: call_graph, dead_code, architecture ---
 
+const UNRESOLVED_HINT: &str = "no request parameter narrows `unresolved`";
+
 /// The call graph reply of MCP and `/call_graph`, each list cut at the list cap.
+/// `unresolved` is listed whole whatever the request asks, so its hint offers no parameter.
 #[derive(serde::Serialize)]
 struct CallGraphReply<'a> {
     edges: &'a [&'a crate::intelligence::call_graph::CallEdge],
@@ -2368,20 +2371,40 @@ struct CallGraphReply<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     unresolved_omitted: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    hint: Option<&'static str>,
+    hint: Option<String>,
 }
 
 impl<'a> CallGraphReply<'a> {
+    /// `pretty` says whether the reply is sent pretty-printed, so the cap counts what is sent.
     fn new(
         edges: &'a [&'a crate::intelligence::call_graph::CallEdge],
         total_edges: usize,
         unresolved: &'a [crate::intelligence::call_graph::UnresolvedCall],
+        pretty: bool,
     ) -> serde_json::Result<Self> {
-        let kept = crate::util::items_within_cap(edges)?;
-        let kept_unresolved = crate::util::items_within_cap(unresolved)?;
+        let (kept, kept_unresolved) = if pretty {
+            (
+                crate::util::pretty_items_within_cap(edges)?,
+                crate::util::pretty_items_within_cap(unresolved)?,
+            )
+        } else {
+            (
+                crate::util::items_within_cap(edges)?,
+                crate::util::items_within_cap(unresolved)?,
+            )
+        };
         let omitted = Some(edges.len() - kept).filter(|n| *n > 0);
         let unresolved_omitted = Some(unresolved.len() - kept_unresolved).filter(|n| *n > 0);
         let cut = omitted.is_some() || unresolved_omitted.is_some();
+        let hint = match (omitted, unresolved_omitted) {
+            (None, None) => None,
+            (Some(_), None) => Some(crate::util::CALL_GRAPH_HINT.to_string()),
+            (None, Some(_)) => Some(UNRESOLVED_HINT.to_string()),
+            (Some(_), Some(_)) => Some(format!(
+                "{} for `edges`; {UNRESOLVED_HINT}",
+                crate::util::CALL_GRAPH_HINT
+            )),
+        };
         Ok(Self {
             edges: &edges[..kept],
             total_edges,
@@ -2389,7 +2412,7 @@ impl<'a> CallGraphReply<'a> {
             truncated: cut.then_some(true),
             omitted,
             unresolved_omitted,
-            hint: cut.then_some(crate::util::CALL_GRAPH_HINT),
+            hint,
         })
     }
 }
@@ -2468,7 +2491,7 @@ async fn call_graph_handler(
             filtered_edges
         };
 
-    CallGraphReply::new(&edges, cg.edges.len(), &cg.unresolved)
+    CallGraphReply::new(&edges, cg.edges.len(), &cg.unresolved, false)
         .and_then(serde_json::to_value)
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
@@ -2734,11 +2757,7 @@ fn run_mcp_shared(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         path,
         Box::new(crate::daemon::index_server::connect_for_session),
     );
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let result = mcp_stdio_loop_backend(stdin.lock(), &mut stdout.lock(), &mut |request| {
-        session.tools_call(request)
-    });
+    let result = mcp_process_loop(&mut |request| session.tools_call(request));
     session.finish();
     result
 }
@@ -2763,11 +2782,11 @@ enum SessionBackend {
 
 type Connector = Box<
     dyn FnMut(
-        &Path,
-    ) -> Result<
-        Box<dyn crate::daemon::ipc::SharedIndexConnection>,
-        crate::daemon::ipc::IpcError,
-    >,
+            &Path,
+        ) -> Result<
+            Box<dyn crate::daemon::ipc::SharedIndexConnection>,
+            crate::daemon::ipc::IpcError,
+        > + Send,
 >;
 
 struct SharedSession {
@@ -3578,15 +3597,7 @@ fn mcp_stdio_loop(
     readiness: &SharedReadiness,
     snapshot: &SharedSnapshot,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    mcp_stdio_loop_readiness(
-        repo_path,
-        readiness,
-        snapshot,
-        stdin.lock(),
-        &mut stdout.lock(),
-    )
+    mcp_process_loop(&mut |request| dispatch_tools_call(request, readiness, repo_path, snapshot))
 }
 
 /// Run the MCP JSON-RPC loop reading newline-delimited requests from
@@ -3600,7 +3611,7 @@ pub fn mcp_stdio_loop_with_io(
     repo_path: &Path,
     index: &CodebaseIndex,
     snapshot: &SharedSnapshot,
-    reader: impl std::io::BufRead,
+    reader: impl std::io::BufRead + Send,
     writer: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Compatibility + test entry point: the caller already holds a fully built
@@ -3622,7 +3633,7 @@ pub fn mcp_stdio_loop_readiness(
     repo_path: &Path,
     readiness: &SharedReadiness,
     snapshot: &SharedSnapshot,
-    reader: impl std::io::BufRead,
+    reader: impl std::io::BufRead + Send,
     writer: &mut impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
     mcp_stdio_loop_backend(reader, writer, &mut |request| {
@@ -3659,15 +3670,111 @@ pub(crate) fn indexing_status_for(request: &Value) -> Value {
     mcp_tool_status(request.get("id").cloned(), &NotReady::Indexing)
 }
 
+/// How many lines the stdin thread holds for the loop, and the loop holds behind a running call.
+const MAX_WAITING_LINES: usize = 32;
+
+/// How often a running call is interrupted to answer waiting pings.
+const PING_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Stack of the thread a tool call runs on: the usual size of a main thread.
+const CALL_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+type Lines = std::sync::mpsc::Receiver<std::io::Result<String>>;
+
+fn read_lines(
+    reader: impl std::io::BufRead,
+    lines: std::sync::mpsc::SyncSender<std::io::Result<String>>,
+) {
+    for line in reader.lines() {
+        let failed = line.is_err();
+        if lines.send(line).is_err() || failed {
+            break;
+        }
+    }
+}
+
+/// [`mcp_dispatch_loop`] over this process's stdin and stdout. The stdin thread is detached: it
+/// can be blocked in a read when the loop has to return.
+fn mcp_process_loop(
+    tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_WAITING_LINES);
+    std::thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), tx));
+    mcp_dispatch_loop(rx, &mut std::io::stdout().lock(), tools_call)
+}
+
+/// [`mcp_dispatch_loop`] over a caller's reader, which must reach its end.
+pub(crate) fn mcp_stdio_loop_backend(
+    reader: impl std::io::BufRead + Send,
+    writer: &mut impl std::io::Write,
+    tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_WAITING_LINES);
+        scope.spawn(move || read_lines(reader, tx));
+        mcp_dispatch_loop(rx, writer, tools_call)
+    })
+}
+
+fn write_message(writer: &mut impl std::io::Write, message: &Value) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *writer, message)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+/// Run one tool call while answering the `ping`s that arrive meanwhile. Other lines go to
+/// `waiting`, in order, for after the call.
+fn call_answering_pings(
+    request: &Value,
+    tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
+    lines: &Lines,
+    waiting: &mut std::collections::VecDeque<std::io::Result<String>>,
+    writer: &mut impl std::io::Write,
+) -> std::io::Result<Value> {
+    use std::sync::mpsc::RecvTimeoutError;
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let call = std::thread::Builder::new()
+            .stack_size(CALL_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                // Dropped when the call returns or panics, which ends the wait below.
+                let _done = done;
+                tools_call(request)
+            })?;
+        while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(PING_POLL) {
+            while waiting.len() < MAX_WAITING_LINES {
+                let Ok(line) = lines.try_recv() else { break };
+                let ping = line
+                    .as_ref()
+                    .ok()
+                    .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter(|r| r["method"] == "ping");
+                match ping {
+                    Some(ping) => {
+                        let pong = mcp_response(ping.get("id").cloned(), json!({}));
+                        write_message(writer, &pong)?;
+                    }
+                    None => waiting.push_back(line),
+                }
+            }
+        }
+        Ok(call
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 /// The JSON-RPC loop with the `tools/call` backend injected. `initialize`, `ping`, `tools/list`,
 /// notifications and parse errors are answered here; `tools_call` receives each `tools/call`
-/// request and returns the complete JSON-RPC response.
-pub(crate) fn mcp_stdio_loop_backend(
-    reader: impl std::io::BufRead,
+/// request and returns the complete JSON-RPC response. Calls run one at a time, in order; a
+/// `ping` is answered while one runs.
+fn mcp_dispatch_loop(
+    lines: Lines,
     writer: &mut impl std::io::Write,
-    tools_call: &mut dyn FnMut(&Value) -> Value,
+    tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for line in reader.lines() {
+    let mut waiting = std::collections::VecDeque::new();
+    while let Some(line) = waiting.pop_front().or_else(|| lines.recv().ok()) {
         let line = line?;
         if line.is_empty() {
             continue;
@@ -3733,7 +3840,9 @@ pub(crate) fn mcp_stdio_loop_backend(
                     "tools": crate::capability::adapter::mcp_tool_schemas()
                 }),
             ),
-            "tools/call" => tools_call(&request),
+            "tools/call" => {
+                call_answering_pings(&request, tools_call, &lines, &mut waiting, writer)?
+            }
             _ => mcp_error_response(id, -32601, "Method not found"),
         };
 
@@ -4958,7 +5067,7 @@ fn dispatch_capability_op(
                 .collect();
 
             // Serialized from borrows: a `Value` of every edge costs several times the text.
-            match CallGraphReply::new(&filtered, cg.edges.len(), &cg.unresolved)
+            match CallGraphReply::new(&filtered, cg.edges.len(), &cg.unresolved, true)
                 .and_then(|reply| serde_json::to_string_pretty(&reply))
             {
                 Ok(text) => mcp_tool_result(id, &text),
@@ -7971,6 +8080,8 @@ mod tests {
         assert!(hint.starts_with("narrow with `target`"), "{hint}");
     }
 
+    const UNRESOLVED_HINT: &str = "no request parameter narrows `unresolved`";
+
     #[test]
     fn mcp_call_graph_above_the_limit_is_cut_and_says_so() {
         let index = make_wide_call_graph_index();
@@ -7987,12 +8098,49 @@ mod tests {
         assert_cut(&body, "edges", "omitted");
         assert_cut(&body, "unresolved", "unresolved_omitted");
         assert_eq!(body["total_edges"], 4000);
+        assert!(body["hint"].as_str().unwrap().contains(UNRESOLVED_HINT));
+        // The limit holds for the two lists as sent, indentation included.
+        assert!(text.len() <= 2 * 128 * 1024 + 512, "{}", text.len());
+    }
+
+    #[test]
+    fn a_hint_for_cut_unresolved_calls_promises_no_narrowing_parameter() {
+        let mut index = make_wide_call_graph_index();
+        index.call_graph.edges.clear();
+        let response = handle_tool_call(
+            Some(json!(1)),
+            "cxpak_graph",
+            &json!({"op": "call_graph"}),
+            &index,
+            Path::new("/tmp"),
+            &make_shared_snapshot(),
+        );
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).expect("valid JSON");
+        assert_eq!(body["hint"], UNRESOLVED_HINT);
     }
 
     fn post_call_graph(uri: &str) -> Value {
+        post_call_graph_with(uri, json!({}))
+    }
+
+    /// Posts to a call graph of 4000 edges under `src/` and 100 outside it.
+    fn post_call_graph_with(uri: &str, params: Value) -> Value {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let shared: SharedIndex = Arc::new(RwLock::new(Arc::new(make_wide_call_graph_index())));
+            let mut index = make_wide_call_graph_index();
+            if params != json!({}) {
+                let outside = index.call_graph.edges[..100].to_vec();
+                index
+                    .call_graph
+                    .edges
+                    .extend(outside.into_iter().map(|mut e| {
+                        e.caller_file = "other/a.rs".into();
+                        e.callee_file = "other/b.rs".into();
+                        e
+                    }));
+            }
+            let shared: SharedIndex = Arc::new(RwLock::new(Arc::new(index)));
             let app = build_router(shared, Arc::new(std::path::PathBuf::from("/tmp")), None);
             let response = app
                 .oneshot(
@@ -8000,7 +8148,7 @@ mod tests {
                         .method("POST")
                         .uri(uri)
                         .header("content-type", "application/json")
-                        .body(axum::body::Body::from("{}"))
+                        .body(axum::body::Body::from(params.to_string()))
                         .unwrap(),
                 )
                 .await
@@ -8019,6 +8167,74 @@ mod tests {
         assert_cut(&body, "edges", "omitted");
         assert_cut(&body, "unresolved", "unresolved_omitted");
         assert_eq!(body["total_edges"], 4000);
+    }
+
+    #[test]
+    fn http_call_graph_cap_applies_after_the_filters() {
+        for uri in ["/call_graph", "/v1/call_graph"] {
+            let body = post_call_graph_with(uri, json!({"workspace": "src"}));
+            assert_cut(&body, "edges", "omitted");
+        }
+    }
+
+    #[test]
+    fn a_ping_is_answered_while_a_call_runs_and_calls_keep_their_order() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |request| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            mcp_tool_result(request.get("id").cloned(), "done")
+        })
+        .unwrap();
+        let ids: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(3), json!(1), json!(2)]);
+    }
+
+    /// Counts the lines handed out, one byte at a time so nothing is read ahead.
+    struct CountedLines<'a>(&'a [u8], Arc<std::sync::atomic::AtomicUsize>);
+
+    impl std::io::Read for CountedLines<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(&mut buf[..1])?;
+            if buf[..n] == *b"\n" {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn lines_waiting_behind_a_call_are_bounded() {
+        let input: String = (0..500)
+            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
+            .collect();
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader =
+            std::io::BufReader::with_capacity(1, CountedLines(input.as_bytes(), read.clone()));
+        let mut output = Vec::new();
+        let mut read_during_first = None;
+        mcp_stdio_loop_backend(reader, &mut output, &mut |request| {
+            if read_during_first.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                read_during_first = Some(read.load(Ordering::SeqCst));
+            }
+            mcp_tool_result(request.get("id").cloned(), "done")
+        })
+        .unwrap();
+        let waiting = read_during_first.expect("a call ran");
+        assert!((2..=100).contains(&waiting), "{waiting} lines read ahead");
+        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 500);
     }
 
     #[test]
