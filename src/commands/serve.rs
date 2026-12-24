@@ -167,24 +167,6 @@ fn filter_observations_by_strength(val: &mut Value, min_pct: f64) {
     }
 }
 
-/// Remove entries from `file_contributions` objects in a serialized convention
-/// value whose key does not start with `focus_prefix`.
-fn filter_contributions_by_focus(val: &mut Value, focus_prefix: &str) {
-    if let Some(map) = val.as_object_mut() {
-        if let Some(contributions) = map.get_mut("file_contributions") {
-            if let Some(contrib_map) = contributions.as_object_mut() {
-                contrib_map.retain(|k, _| k.starts_with(focus_prefix));
-            }
-        }
-        // Recurse into nested objects
-        for v in map.values_mut() {
-            if v.is_object() {
-                filter_contributions_by_focus(v, focus_prefix);
-            }
-        }
-    }
-}
-
 /// Scan and parse all files in a path, returning a fully built CodebaseIndex.
 pub fn build_index(path: &Path) -> Result<CodebaseIndex, Box<dyn std::error::Error>> {
     build_index_with_workspace(path, None)
@@ -1012,6 +994,27 @@ struct V1FocusParams {
     workspace: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct V1LimitParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct V1DriftParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    save_baseline: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct V1CrossLangParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    file: Option<String>,
+}
+
 /// Optional request body for `POST /v1/conventions`.
 /// All fields are optional; an empty `{}` body (or a body with unknown keys)
 /// deserialises without error, keeping backward compatibility.
@@ -1024,8 +1027,6 @@ struct V1ConventionsParams {
     category: Option<String>,
     /// Minimum pattern strength: "all" | "mixed" | "trend" | "convention".
     strength: Option<String>,
-    /// Path prefix to filter `file_contributions` entries.
-    focus: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1039,6 +1040,7 @@ struct V1PredictParams {
 #[derive(serde::Deserialize)]
 struct V1DataFlowParams {
     symbol: Option<String>,
+    sink: Option<String>,
     depth: Option<usize>,
     focus: Option<String>,
     workspace: Option<String>,
@@ -1047,6 +1049,7 @@ struct V1DataFlowParams {
 #[derive(serde::Deserialize)]
 struct V1CallGraphParams {
     target: Option<String>,
+    depth: Option<usize>,
     focus: Option<String>,
     workspace: Option<String>,
 }
@@ -1216,7 +1219,6 @@ async fn v1_conventions_handler(
     let profile = &idx.conventions;
     let category = params.category.as_deref().unwrap_or("all");
     let strength_filter = params.strength.as_deref().unwrap_or("all");
-    let focus = params.focus.as_deref();
     let token_budget = params
         .tokens
         .unwrap_or(crate::conventions::render::MAX_MCP_CONVENTIONS_TOKENS);
@@ -1242,9 +1244,6 @@ async fn v1_conventions_handler(
     };
     if min_pct > 0.0 {
         filter_observations_by_strength(&mut result, min_pct);
-    }
-    if let Some(focus_prefix) = focus {
-        filter_contributions_by_focus(&mut result, focus_prefix);
     }
 
     let result = crate::conventions::render::render_budgeted_conventions(result, token_budget);
@@ -1279,7 +1278,7 @@ async fn v1_briefing_handler(
 
 async fn v1_risks_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1LimitParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
@@ -1299,6 +1298,7 @@ async fn v1_risks_handler(
     if let Some(ref prefix) = focus {
         risks.retain(|r| r.path.starts_with(prefix));
     }
+    risks.truncate(params.limit.unwrap_or(risks.len()));
     Ok(axum::Json(serde_json::json!({"risks": risks})))
 }
 
@@ -1310,9 +1310,10 @@ async fn v1_architecture_handler(
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1321,7 +1322,7 @@ async fn v1_architecture_handler(
         )
     })?;
     let mut map = crate::intelligence::architecture::build_architecture_map(&idx, 2);
-    if let Some(ref prefix) = focus {
+    if let Some(ref prefix) = focus.or(workspace) {
         map.modules.retain(|m| m.prefix.starts_with(prefix));
     }
     Ok(axum::Json(
@@ -1341,9 +1342,10 @@ async fn v1_call_graph_handler(
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1352,12 +1354,17 @@ async fn v1_call_graph_handler(
         )
     })?;
     let cg = &idx.call_graph;
-    let filtered: Vec<_> = cg
-        .edges
-        .iter()
+    // An unknown target selects no edges, with or without `depth`.
+    let candidates: Vec<_> = match (target.as_deref(), params.depth) {
+        (Some(t), Some(depth)) => idx.call_neighbourhood(t, depth).unwrap_or_default(),
+        _ => cg.edges.iter().collect(),
+    };
+    let filtered: Vec<_> = candidates
+        .into_iter()
         .filter(|e| {
             let t_match = target
                 .as_ref()
+                .filter(|_| params.depth.is_none())
                 .map(|t| {
                     e.caller_file.contains(t.as_str())
                         || e.callee_file.contains(t.as_str())
@@ -1371,7 +1378,13 @@ async fn v1_call_graph_handler(
                     e.caller_file.starts_with(f.as_str()) || e.callee_file.starts_with(f.as_str())
                 })
                 .unwrap_or(true);
-            t_match && f_match
+            let w_match = workspace
+                .as_ref()
+                .map(|ws| {
+                    e.caller_file.starts_with(ws.as_str()) && e.callee_file.starts_with(ws.as_str())
+                })
+                .unwrap_or(true);
+            t_match && f_match && w_match
         })
         .collect();
     Ok(axum::Json(
@@ -1381,15 +1394,16 @@ async fn v1_call_graph_handler(
 
 async fn v1_dead_code_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1LimitParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1397,10 +1411,14 @@ async fn v1_dead_code_handler(
             "lock poisoned",
         )
     })?;
-    let dead = crate::intelligence::dead_code::detect_dead_code(&idx, focus.as_deref());
+    let dead = crate::intelligence::dead_code::detect_dead_code(
+        &idx,
+        focus.as_deref().or(workspace.as_deref()),
+    );
     let total = dead.len();
+    let shown = &dead[..params.limit.unwrap_or(total).min(total)];
     Ok(axum::Json(
-        serde_json::json!({"dead_symbols": dead, "total": total}),
+        serde_json::json!({"dead_symbols": shown, "total": total}),
     ))
 }
 
@@ -1438,9 +1456,10 @@ async fn v1_predict_handler(
             "max depth 10",
         ));
     }
-    if let Some(f) = params.focus.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(f)?;
-    }
+    let focus = match params.focus.as_deref().filter(|s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
     if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
         normalize_path_param(ws)?;
     }
@@ -1454,7 +1473,7 @@ async fn v1_predict_handler(
     let refs: Vec<&str> = normalized.iter().map(|s| s.as_str()).collect();
     let known_files: std::collections::HashSet<&str> =
         idx.files.iter().map(|f| f.relative_path.as_str()).collect();
-    let result = crate::intelligence::predict::predict(
+    let mut result = crate::intelligence::predict::predict(
         &refs,
         &idx.graph,
         &idx.pagerank,
@@ -1463,6 +1482,7 @@ async fn v1_predict_handler(
         depth,
         &known_files,
     );
+    result.apply_focus(focus.as_deref());
     Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1532,7 +1552,7 @@ async fn v1_retrieval_handler(
 async fn v1_drift_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
     axum::extract::Extension(repo): axum::extract::Extension<SharedPath>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1DriftParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
@@ -1548,7 +1568,11 @@ async fn v1_drift_handler(
             "lock poisoned",
         )
     })?;
-    let mut report = crate::intelligence::drift::build_drift_report(&idx, &repo, false);
+    let mut report = crate::intelligence::drift::build_drift_report(
+        &idx,
+        &repo,
+        params.save_baseline.unwrap_or(false),
+    );
     report.apply_focus(focus.as_deref());
     Ok(axum::Json(serde_json::to_value(report).map_err(|_| {
         v1_error(
@@ -1608,34 +1632,11 @@ async fn v1_data_flow_handler(
             "max depth 10",
         ));
     }
-    if let Some(f) = params.focus.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(f)?;
-    }
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
-    let idx = index.read().map_err(|_| {
-        v1_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "lock poisoned",
-        )
-    })?;
-    let result = crate::intelligence::data_flow::trace_data_flow(&symbol, None, depth, &idx);
-    Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
-        v1_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "serialization_failed",
-            "could not serialize response",
-        )
-    })?))
-}
-
-async fn v1_cross_lang_handler(
-    axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
-) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
-    let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
+    let sink = match params.sink.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(normalize_symbol_param(s)?),
+        None => None,
+    };
+    let focus = match params.focus.as_deref().filter(|s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
@@ -1649,17 +1650,53 @@ async fn v1_cross_lang_handler(
             "lock poisoned",
         )
     })?;
-    let edges: Vec<_> = if let Some(ref prefix) = focus {
-        idx.cross_lang_edges
-            .iter()
-            .filter(|e| {
+    let mut result =
+        crate::intelligence::data_flow::trace_data_flow(&symbol, sink.as_deref(), depth, &idx);
+    result.apply_focus(focus.as_deref());
+    Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
+        v1_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_failed",
+            "could not serialize response",
+        )
+    })?))
+}
+
+async fn v1_cross_lang_handler(
+    axum::extract::State(index): axum::extract::State<SharedIndex>,
+    axum::Json(params): axum::Json<V1CrossLangParams>,
+) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
+    let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
+    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        normalize_path_param(ws)?;
+    }
+    let file = match params.file.as_deref().filter(|s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
+    let idx = index.read().map_err(|_| {
+        v1_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "lock poisoned",
+        )
+    })?;
+    let edges: Vec<_> = idx
+        .cross_lang_edges
+        .iter()
+        .filter(|e| {
+            file.as_ref()
+                .is_none_or(|f| e.source_file == *f || e.target_file == *f)
+        })
+        .filter(|e| {
+            focus.as_ref().is_none_or(|prefix| {
                 e.source_file.contains(prefix.as_str()) || e.target_file.contains(prefix.as_str())
             })
-            .cloned()
-            .collect()
-    } else {
-        idx.cross_lang_edges.clone()
-    };
+        })
+        .collect();
     Ok(axum::Json(serde_json::json!({"edges": edges})))
 }
 
@@ -3819,6 +3856,46 @@ fn build_data_summary(index: &CodebaseIndex, focus: Option<&str>) -> Value {
     })
 }
 
+/// The convention profile narrowed by the `category` and `strength`
+/// parameters.
+pub(crate) fn filtered_conventions(index: &CodebaseIndex, args: &Value) -> Value {
+    let category = args
+        .get("category")
+        .and_then(|c| c.as_str())
+        .unwrap_or("all");
+    let strength_filter = args
+        .get("strength")
+        .and_then(|s| s.as_str())
+        .unwrap_or("all");
+    let profile = &index.conventions;
+
+    let mut result = match category {
+        "naming" => serde_json::to_value(&profile.naming).unwrap_or_default(),
+        "imports" => serde_json::to_value(&profile.imports).unwrap_or_default(),
+        "errors" => serde_json::to_value(&profile.errors).unwrap_or_default(),
+        "dependencies" => serde_json::to_value(&profile.dependencies).unwrap_or_default(),
+        "testing" => serde_json::to_value(&profile.testing).unwrap_or_default(),
+        "visibility" => serde_json::to_value(&profile.visibility).unwrap_or_default(),
+        "functions" => serde_json::to_value(&profile.functions).unwrap_or_default(),
+        "git_health" => serde_json::to_value(&profile.git_health).unwrap_or_default(),
+        _ => serde_json::to_value(profile).unwrap_or_default(),
+    };
+
+    // Apply strength filter: remove observations whose strength is below threshold.
+    // Valid values: "convention" (≥90%), "trend" (≥70%), "mixed" (≥50%), "all".
+    let min_pct: f64 = match strength_filter {
+        "convention" => 90.0,
+        "trend" => 70.0,
+        "mixed" => 50.0,
+        _ => 0.0, // "all" — no filtering
+    };
+    if min_pct > 0.0 {
+        filter_observations_by_strength(&mut result, min_pct);
+    }
+
+    result
+}
+
 /// Dispatch a resolved capability `op` to its core. Each arm below is the former
 /// `cxpak_*` tool body, re-keyed to the catalog capability id (C3, ADR-0182);
 /// `graph`/`retrieval`/`data` are the newly MCP-surfaced cores.
@@ -3830,6 +3907,24 @@ fn dispatch_capability_op(
     repo_path: &Path,
     snapshot: &SharedSnapshot,
 ) -> Value {
+    // `tokens` is not validated: an unparseable MCP budget selects the default.
+    // Every op reads it as a string.
+    let mut args = args.clone();
+    let tokens = args.as_object_mut().and_then(|map| map.remove("tokens"));
+    let declared = crate::capability::catalog()
+        .iter()
+        .find(|c| c.id == op)
+        .map_or(&[][..], |c| c.inputs);
+    if let Err(e) = crate::capability::validate_params(&args, declared) {
+        return mcp_tool_error(id, &format!("Error: {e}"));
+    }
+    if let Some(value) = tokens {
+        args["tokens"] = match value.as_u64() {
+            Some(n) => json!(n.to_string()),
+            None => value,
+        };
+    }
+    let args = &args;
     match op {
         // ---- Newly MCP-surfaced cores (B1 graph, C1 retrieval, C3 data) -----
         "graph" => {
@@ -4067,6 +4162,15 @@ fn dispatch_capability_op(
             } else {
                 vec![]
             };
+
+            let symbol_matches: Vec<_> = symbol_matches
+                .into_iter()
+                .filter(|(file, _)| matches_focus(file, focus))
+                .collect();
+            let content_matches: Vec<_> = content_matches
+                .into_iter()
+                .filter(|path| matches_focus(path, focus))
+                .collect();
 
             let found = !symbol_matches.is_empty() || !content_matches.is_empty();
 
@@ -4642,57 +4746,11 @@ fn dispatch_capability_op(
             )
         }
         "conventions" => {
-            let category = args
-                .get("category")
-                .and_then(|c| c.as_str())
-                .unwrap_or("all");
-            let strength_filter = args
-                .get("strength")
-                .and_then(|s| s.as_str())
-                .unwrap_or("all");
-            let focus = args.get("focus").and_then(|f| f.as_str());
             let token_budget = args
                 .get("tokens")
-                .and_then(|t| t.as_str())
-                .and_then(|t| crate::cli::parse_token_count(t).ok())
-                .or_else(|| {
-                    args.get("tokens")
-                        .and_then(|t| t.as_u64())
-                        .map(|n| n as usize)
-                })
+                .and_then(crate::capability::token_count)
                 .unwrap_or(crate::conventions::render::MAX_MCP_CONVENTIONS_TOKENS);
-
-            let profile = &index.conventions;
-
-            let mut result = match category {
-                "naming" => serde_json::to_value(&profile.naming).unwrap_or_default(),
-                "imports" => serde_json::to_value(&profile.imports).unwrap_or_default(),
-                "errors" => serde_json::to_value(&profile.errors).unwrap_or_default(),
-                "dependencies" => serde_json::to_value(&profile.dependencies).unwrap_or_default(),
-                "testing" => serde_json::to_value(&profile.testing).unwrap_or_default(),
-                "visibility" => serde_json::to_value(&profile.visibility).unwrap_or_default(),
-                "functions" => serde_json::to_value(&profile.functions).unwrap_or_default(),
-                "git_health" => serde_json::to_value(&profile.git_health).unwrap_or_default(),
-                _ => serde_json::to_value(profile).unwrap_or_default(),
-            };
-
-            // Apply strength filter: remove observations whose strength is below threshold.
-            // Valid values: "convention" (≥90%), "trend" (≥70%), "mixed" (≥50%), "all".
-            let min_pct: f64 = match strength_filter {
-                "convention" => 90.0,
-                "trend" => 70.0,
-                "mixed" => 50.0,
-                _ => 0.0, // "all" — no filtering
-            };
-            if min_pct > 0.0 {
-                filter_observations_by_strength(&mut result, min_pct);
-            }
-
-            // Apply focus filter: prune file_contributions (if present) to entries
-            // whose path matches the prefix.
-            if let Some(focus_prefix) = focus {
-                filter_contributions_by_focus(&mut result, focus_prefix);
-            }
+            let result = filtered_conventions(index, args);
 
             // Apply token budget AFTER category/strength/focus filters.
             // A narrow result already under budget returns in full with no omission marker.
@@ -4764,60 +4822,12 @@ fn dispatch_capability_op(
             let workspace = args.get("workspace").and_then(|w| w.as_str());
             let cg = &index.call_graph;
 
-            // BFS from the seed files/symbols up to `depth` hops.
-            // If no target is given, all edges are considered seeds (depth=1 returns all).
-            let seed_edges: Vec<&crate::intelligence::call_graph::CallEdge> = cg
-                .edges
-                .iter()
-                .filter(|e| {
-                    if let Some(t) = target {
-                        e.caller_file.contains(t)
-                            || e.callee_file.contains(t)
-                            || e.caller_symbol.contains(t)
-                            || e.callee_symbol.contains(t)
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-
-            // BFS: collect files reachable within `depth` hops from seed edges.
-            let filtered: Vec<&crate::intelligence::call_graph::CallEdge> = if target.is_some() {
-                let mut reachable: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut frontier: Vec<String> = seed_edges
-                    .iter()
-                    .flat_map(|e| [e.caller_file.clone(), e.callee_file.clone()])
-                    .collect();
-                for f in &frontier {
-                    reachable.insert(f.clone());
-                }
-                for _ in 0..depth.saturating_sub(1) {
-                    let next: Vec<String> = cg
-                        .edges
-                        .iter()
-                        .filter(|e| {
-                            reachable.contains(&e.caller_file) || reachable.contains(&e.callee_file)
-                        })
-                        .flat_map(|e| [e.caller_file.clone(), e.callee_file.clone()])
-                        .filter(|f| !reachable.contains(f))
-                        .collect();
-                    if next.is_empty() {
-                        break;
-                    }
-                    frontier = next;
-                    for f in &frontier {
-                        reachable.insert(f.clone());
-                    }
-                }
-                cg.edges
-                    .iter()
-                    .filter(|e| {
-                        reachable.contains(&e.caller_file) && reachable.contains(&e.callee_file)
-                    })
-                    .collect()
-            } else {
-                seed_edges
+            let filtered: Vec<&crate::intelligence::call_graph::CallEdge> = match target {
+                Some(t) => match index.call_neighbourhood(t, depth) {
+                    Ok(edges) => edges,
+                    Err(e) => return mcp_tool_error(id, &format!("Error: {e}")),
+                },
+                None => cg.edges.iter().collect(),
             };
 
             // Apply focus filter
@@ -4949,21 +4959,7 @@ fn dispatch_capability_op(
                 depth,
                 &known_files,
             );
-            // Apply focus filter: keep only impact entries whose path starts with prefix
-            if let Some(focus_prefix) = focus {
-                result
-                    .structural_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .historical_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .call_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .test_impact
-                    .retain(|tp| tp.test_file.starts_with(focus_prefix));
-            }
+            result.apply_focus(focus);
             mcp_tool_result(
                 id,
                 &serde_json::to_string_pretty(&result).unwrap_or_default(),
@@ -5267,7 +5263,7 @@ fn dispatch_capability_op(
             }
             #[cfg(not(feature = "visual"))]
             {
-                let _ = (visual_type, format, focus, symbol, files_arg);
+                let _ = (visual_type, format, symbol, files_arg);
                 mcp_tool_error(
                     id,
                     "Error: cxpak_insight (op: \"visual\") requires the 'visual' feature flag. Rebuild with: cargo build --features visual",
@@ -5275,7 +5271,6 @@ fn dispatch_capability_op(
             }
         }
         "onboard" => {
-            let focus = args.get("focus").and_then(|v| v.as_str());
             let format = args
                 .get("format")
                 .and_then(|v| v.as_str())
@@ -5283,7 +5278,7 @@ fn dispatch_capability_op(
 
             #[cfg(feature = "visual")]
             {
-                let map = crate::visual::onboard::compute_onboarding_map(index, focus);
+                let map = crate::visual::onboard::compute_onboarding_map(index, None);
                 let content = if format == "markdown" {
                     crate::visual::onboard::render_onboarding_markdown(&map)
                 } else {
@@ -5293,7 +5288,7 @@ fn dispatch_capability_op(
             }
             #[cfg(not(feature = "visual"))]
             {
-                let _ = (focus, format);
+                let _ = format;
                 mcp_tool_error(
                     id,
                     "Error: cxpak_insight (op: \"onboard\") requires the 'visual' feature flag. Rebuild with: cargo build --features visual",

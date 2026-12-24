@@ -214,20 +214,15 @@ where
     }
 }
 
-/// Entry point for `cxpak lsp` — runs the LSP server over stdio until stdin
-/// closes OR the client sends `exit` (#114: both must terminate the
-/// process, not just end an in-process loop).
-pub fn run_stdio(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use tower_lsp::{LspService, Server};
-    // Anchor before indexing: a root that cannot be resolved is an error the
-    // caller should see, not a placeholder to serve wrong answers from.
-    let path = &workspace_root(path)?;
-    let index = crate::commands::serve::build_index(path)?;
-    // Inner Arc so the LSP dispatch can take an O(1) snapshot and run
-    // long-running custom methods without holding the lock — see
-    // SharedIndex docs in commands::serve.
-    let shared = std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(index)));
-    let shared_path = std::sync::Arc::new(path.to_path_buf());
+/// The language server with every `cxpak/*` method registered.
+pub fn build_service(
+    shared: crate::commands::serve::SharedIndex,
+    shared_path: std::sync::Arc<std::path::PathBuf>,
+) -> (
+    DefaultParams<tower_lsp::LspService<CxpakLspBackend>>,
+    tower_lsp::ClientSocket,
+) {
+    use tower_lsp::LspService;
     let (service, socket) = LspService::build(|client| {
         CxpakLspBackend::new(
             client,
@@ -255,6 +250,57 @@ pub fn run_stdio(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error
     )
     .custom_method("cxpak/dataFlow", CxpakLspBackend::custom_data_flow)
     .finish();
+    (DefaultParams(service), socket)
+}
+
+/// Gives a `cxpak/*` request without `params` a `null` one. tower-lsp rejects
+/// a custom method that has no `params` member.
+pub struct DefaultParams<S>(S);
+
+impl<S> tower::Service<tower_lsp::jsonrpc::Request> for DefaultParams<S>
+where
+    S: tower::Service<tower_lsp::jsonrpc::Request>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: tower_lsp::jsonrpc::Request) -> Self::Future {
+        if request.params().is_some() || !request.method().starts_with("cxpak/") {
+            return self.0.call(request);
+        }
+        let (method, id, _) = request.into_parts();
+        let mut builder =
+            tower_lsp::jsonrpc::Request::build(method).params(serde_json::Value::Null);
+        if let Some(id) = id {
+            builder = builder.id(id);
+        }
+        self.0.call(builder.finish())
+    }
+}
+
+/// Entry point for `cxpak lsp` — runs the LSP server over stdio until stdin
+/// closes OR the client sends `exit` (#114: both must terminate the
+/// process, not just end an in-process loop).
+pub fn run_stdio(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use tower_lsp::Server;
+    // Anchor before indexing: a root that cannot be resolved is an error the
+    // caller should see, not a placeholder to serve wrong answers from.
+    let path = &workspace_root(path)?;
+    let index = crate::commands::serve::build_index(path)?;
+    // Inner Arc so the LSP dispatch can take an O(1) snapshot and run
+    // long-running custom methods without holding the lock — see
+    // SharedIndex docs in commands::serve.
+    let shared = std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(index)));
+    let shared_path = std::sync::Arc::new(path.to_path_buf());
+    let (service, socket) = build_service(shared, shared_path);
 
     // #114: observe `shutdown`/`exit` independently of tower-lsp's own
     // stdin-driven loop — see `ExitWatch` for why that loop alone cannot

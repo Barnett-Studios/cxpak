@@ -329,6 +329,22 @@ pub fn call_graph_impact(
 // Orchestrator
 // ---------------------------------------------------------------------------
 
+impl PredictionResult {
+    /// Keeps only the impact entries and tests under the `focus` path prefix.
+    pub fn apply_focus(&mut self, focus: Option<&str>) {
+        let Some(prefix) = focus else { return };
+        for entries in [
+            &mut self.structural_impact,
+            &mut self.historical_impact,
+            &mut self.call_impact,
+        ] {
+            entries.retain(|entry| entry.path.starts_with(prefix));
+        }
+        self.test_impact
+            .retain(|test| test.test_file.starts_with(prefix));
+    }
+}
+
 /// Compute full prediction result for a set of changed files.
 ///
 /// `known_files` — every real path the index holds, independent of edge
