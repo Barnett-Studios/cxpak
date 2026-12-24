@@ -15,7 +15,7 @@ This adds cxpak to the project's MCP configuration. After running, use `/mcp` to
 
 If cxpak is not installed, install it first:
 ```bash
-brew tap Barnett-Studios/tap && brew install cxpak
+brew install Barnett-Studios/tap/cxpak
 ```
 
 Or via cargo:

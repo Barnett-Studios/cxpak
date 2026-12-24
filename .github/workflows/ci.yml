@@ -82,6 +82,13 @@ jobs:
           fi
           echo "default tree is rmcp-free; --features client pulls it in"
       - run: cargo test --verbose --features client
+      # The plugin's shell suite, against the cxpak this commit builds: `ensure-cxpak`
+      # takes the first compatible binary on PATH.
+      - name: plugin shell tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy bats
+          cargo build
+          PATH="$PWD/target/debug:$PATH" bats plugin/tests
 
   bench:
     # Recall-regression gate (ADR-0172). Two layers:
@@ -141,6 +148,10 @@ jobs:
         run: cargo check --no-default-features
       - name: The minimal library (one grammar)
         run: cargo check --no-default-features --features lang-rust
+      - name: The plugin loader, which no default build compiles
+        run: |
+          cargo test --features plugins --lib plugin::
+          cargo test --features plugins --test plugin_cli
 
   coverage:
     runs-on: ubuntu-latest
@@ -186,3 +197,11 @@ jobs:
             exit 1
           fi
           echo "glibc-floor.sh correctly failed on the 2.39 fixture"
+
+  sign-release-selftest:
+    # Runs ci/sign-release.sh against dummy archives with a stand-in cosign.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: self-test release checksums and signing
+        run: ci/sign-release-test.sh

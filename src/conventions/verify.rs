@@ -49,6 +49,8 @@ pub struct ChangedFile {
 /// - No `git_ref` → `diff_index_to_workdir` (uncommitted changes vs HEAD)
 /// - `git_ref` provided → `diff_tree_to_tree` (ref..HEAD)
 /// - `focus` → filter to paths under prefix
+///
+/// Credential files are left out, under either name of a rename.
 pub fn get_changed_lines(
     repo_path: &Path,
     git_ref: Option<&str>,
@@ -56,7 +58,7 @@ pub fn get_changed_lines(
 ) -> Result<Vec<ChangedFile>, String> {
     let repo = git2::Repository::discover(repo_path).map_err(|e| format!("Not a git repo: {e}"))?;
 
-    let diff = if let Some(ref_str) = git_ref {
+    let mut diff = if let Some(ref_str) = git_ref {
         // Diff between ref and HEAD
         let head_commit = repo
             .head()
@@ -81,7 +83,7 @@ pub fn get_changed_lines(
     } else {
         // Uncommitted changes vs HEAD
         let head = repo.head().ok().and_then(|r| r.peel_to_tree().ok());
-        repo.diff_tree_to_workdir_with_index(head.as_ref(), None)
+        crate::git::diff_to_workdir(&repo, head.as_ref())
             .map_err(|e| format!("Diff failed: {e}"))?
     };
 
@@ -146,6 +148,11 @@ pub fn get_changed_lines(
         }),
     )
     .ok();
+
+    let root = repo.workdir().unwrap_or(repo_path);
+    let withheld = crate::scanner::credential_paths_in_diff(root, &mut diff)
+        .map_err(|e| format!("Credential rules failed: {e}"))?;
+    files.retain(|file| !withheld.contains(&file.path));
 
     for file in &mut files {
         if let Some(lines) = line_map.remove(&file.path) {

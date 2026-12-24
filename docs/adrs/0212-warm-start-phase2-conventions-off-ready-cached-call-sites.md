@@ -60,9 +60,9 @@ trade; it has to be chosen and recorded.
   fresh derived cache, making this a non-issue for a repo with the hook installed. *Cons:* **not
   universal** — ADR-0210's Context already names "some harnesses kill an MCP server that is slow to
   start," and some sessions start `cxpak serve --mcp` in a repo or worktree that never ran the hook
-  (a fresh clone, a harness without `conductr`'s `commit-msg`/`post-commit` wiring, cxpak used
-  standalone). Rejected as the sole fix because it is contingent on an external, optional
-  integration cxpak cannot assume; it may still help in practice and is unaffected by this decision.
+  (a fresh clone, a harness that does not install the post-commit hook, cxpak used standalone).
+  Rejected as the sole fix because it is contingent on an external, optional integration cxpak
+  cannot assume; it may still help in practice and is unaffected by this decision.
 
 ### Call graph
 

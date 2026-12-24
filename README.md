@@ -36,8 +36,8 @@ cxpak indexes your codebase using tree-sitter across 44 languages, builds a type
 ## Install
 
 ```bash
-brew tap Barnett-Studios/tap && brew install cxpak   # macOS/Linux
-cargo install cxpak                                   # any platform, incl. Windows
+brew install Barnett-Studios/tap/cxpak   # macOS/Linux
+cargo install cxpak                      # any platform, incl. Windows
 ```
 
 On Windows, `cargo install cxpak` works, or download the prebuilt
@@ -424,6 +424,28 @@ v2.0.0 establishes semver for the MCP API. Tool names, parameters, and response 
 ## Architecture decisions
 
 Every architecturally significant decision is recorded as an ADR in [`docs/adrs/`](docs/adrs/) -- what was chosen, the options considered, and the conditions under which to revisit it. The records span parsing, the typed dependency graph, relevance scoring, token budgeting, the MCP/HTTP/LSP surfaces, and distribution. Records 0001-0162 were reconstructed across v0.1.0 -> v2.2.1; 0163 onward are written at decision time, now through 0199 (v3.1.0). Start with [the index](docs/adrs/INDEX.md).
+
+## Verify a download
+
+Releases after v3.8.1 carry, for each archive, a keyless [cosign](https://github.com/sigstore/cosign)
+signature bundle (`<archive>.sigstore.json`), and one `SHA256SUMS` over all archives. v3.8.1 and
+earlier have neither.
+
+With cosign 3, download an archive and its bundle from the release page, then:
+
+```sh
+cosign verify-blob cxpak-x86_64-unknown-linux-gnu.tar.gz \
+  --bundle cxpak-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/Barnett-Studios/cxpak/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+`Verified OK` means this repository's release workflow signed exactly that file on a `v*` tag. The
+bundle carries the transparency-log proof, but cosign still fetches Sigstore's trust root. To verify
+without a network, run `cosign initialize` once while online, then add
+`--trusted-root ~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`.
+
+`SHA256SUMS` on its own detects a corrupted download, not a replaced one.
 
 ## License
 
