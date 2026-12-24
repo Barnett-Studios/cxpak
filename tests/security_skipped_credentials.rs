@@ -310,3 +310,30 @@ async fn tracked_files_of_a_submodule_are_listed() {
 
     assert_eq!(listed(&surface(&root).await), ["libs/child/deploy_key"]);
 }
+
+const IN_UNSCANNED_FOLDERS: [&str; 3] =
+    ["build/id_rsa", "node_modules/pkg/.env", "vendor/deploy_key"];
+
+#[tokio::test]
+async fn tracked_files_in_folders_never_scanned_are_listed() {
+    let (_dir, root) = repo();
+    for name in IN_UNSCANNED_FOLDERS {
+        commit_file(&root, name, SECRET);
+    }
+
+    assert_eq!(listed(&surface(&root).await), IN_UNSCANNED_FOLDERS);
+}
+
+#[tokio::test]
+async fn without_git_files_in_folders_never_scanned_are_not_listed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    write(&root, "src/main.rs", "fn main() {}\n");
+    write(&root, "deploy_key", SECRET);
+    for name in IN_UNSCANNED_FOLDERS {
+        write(&root, name, SECRET);
+    }
+
+    assert_eq!(listed(&surface(&root).await), ["deploy_key"]);
+}
