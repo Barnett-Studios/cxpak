@@ -207,9 +207,6 @@ impl CodebaseIndex {
             .collect()
     }
 
-    /// Find all files whose content contains `target` as a substring (case-insensitive).
-    ///
-    /// Returns the relative paths of matching files.
     /// [`CallGraph::neighbourhood`] for `target`; an error when `target` matches
     /// no edge, file path or symbol.
     ///
@@ -231,6 +228,9 @@ impl CodebaseIndex {
         Ok(edges)
     }
 
+    /// Find all files whose content contains `target` as a substring (case-insensitive).
+    ///
+    /// Returns the relative paths of matching files.
     pub fn find_content_matches<'a>(&'a self, target: &str) -> Vec<&'a str> {
         let target_lower = target.to_lowercase();
         self.files

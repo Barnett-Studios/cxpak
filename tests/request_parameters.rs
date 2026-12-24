@@ -1071,3 +1071,16 @@ fn http_parameters_select_what_the_other_surfaces_select() {
     let (status, text) = over_http(&app, &runtime, "/v1/cross_lang", &json!({"file": "../x"}));
     assert_eq!(status, 400, "{text}");
 }
+
+#[test]
+fn http_dead_code_without_parameters_is_the_unfocused_detection() {
+    let dir = repo();
+    let idx = rich_index(dir.path());
+    let dead = cxpak::intelligence::dead_code::detect_dead_code(&idx, None);
+    let expected = json!({"total": dead.len(), "dead_symbols": dead});
+    let app = router(idx, dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (status, text) = over_http(&app, &runtime, "/v1/dead_code", &json!({}));
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
+}
