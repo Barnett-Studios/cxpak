@@ -103,7 +103,7 @@ pub const BUILTIN_IGNORES: &[&str] = &[
 /// pattern silently dropped every file under a `src/credentials/` or `pkg/kubeconfig/`
 /// directory, real source included, with no diagnostic (the exact defect class the
 /// extensionless-glob comment above already rejected, reached by a different door). These
-/// patterns are instead matched against each FILE's own basename only, post-walk (see
+/// patterns are instead matched, ignoring case, against each FILE only, post-walk (see
 /// `Scanner::scan`), and a basename match is further exempted when `detect_language`
 /// recognises its extension — `id_rsa_*` is the suffixed-ssh-key convention and also,
 /// unavoidably given gitignore glob has no "stop before a dot" syntax, every
@@ -164,4 +164,101 @@ pub const CREDENTIAL_IGNORES: &[&str] = &[
     ".dockercfg",
     ".s3cfg",
     ".boto",
+    // SSH host keys, PKCS#8 keys
+    "ssh_host_*_key",
+    "*.pkcs8",
+    // Android signing
+    "key.properties",
+    "keystore.properties",
+    // Cloud provider keys, exports and token caches
+    "*-service-account.json",
+    "serviceAccountKey.json",
+    "*-firebase-adminsdk-*.json",
+    "application_default_credentials.json",
+    "client_secret_*.json",
+    "credentials.csv",
+    "accessKeys.csv",
+    "msal_token_cache.json",
+    "accessTokens.json",
+    // Terraform state, variable values and CLI tokens
+    "*.tfstate",
+    "*.tfstate.backup",
+    "*.tfvars",
+    ".terraformrc",
+    "credentials.tfrc.json",
+    // Database, VPN and netrc files
+    "pgpass.conf",
+    ".mylogin.cnf",
+    "*.ovpn",
+    "wg[0-9].conf",
+    "_netrc",
+    // PGP exports and password stores
+    "private.asc",
+    "private-key.asc",
+    "*.kdbx",
+    "*.kdb",
+    "*.keychain",
+    "*.keychain-db",
+    "*.agekey",
+    // dotenv and framework secrets
+    "*.env",
+    "secrets.toml",
+    ".vault_pass",
+    // Names that are secret only inside their tool's folder
+    "**/.cargo/credentials.toml",
+    "**/.m2/settings.xml",
+    "**/.m2/settings-security.xml",
+    "**/.docker/config.json",
+    "**/.kube/config",
+    "**/etc/kubernetes/admin.conf",
+    "**/.config/gh/hosts.yml",
+    "**/.config/sops/age/keys.txt",
+    // Stored logins and token caches
+    ".vault-token",
+    ".dockerconfigjson",
+    // Composer at the repository root, and the tool folders that keep an auth.json
+    "/auth.json",
+    "**/containers/auth.json",
+    "**/.composer/auth.json",
+    "**/.config/composer/auth.json",
+    "**/.codex/auth.json",
+    ".credentials.json",
+    "oauth_creds.json",
+    "**/github-copilot/apps.json",
+    "**/github-copilot/hosts.json",
+    "**/gcloud/credentials.db",
+    "**/gcloud/access_tokens.db",
+    "**/legacy_credentials/*/adc.json",
+    "**/.aws/sso/cache/*.json",
+    "**/.aws/cli/cache/*.json",
+    "msal_token_cache.bin",
+    "service_principal_entries.json",
+    // Cloud key downloads and deployment settings
+    "rootkey.csv",
+    "*_accessKeys.csv",
+    "*_credentials.csv",
+    "*.publishsettings",
+    "local.settings.json",
+    "*.tfvars.json",
+    // Kubeconfig files
+    "*.kubeconfig",
+    "**/etc/kubernetes/super-admin.conf",
+    "**/etc/kubernetes/controller-manager.conf",
+    "**/etc/kubernetes/scheduler.conf",
+    "**/etc/kubernetes/kubelet.conf",
+    // Database, file transfer and storage clients
+    ".pg_service.conf",
+    "**/.dbeaver/credentials-config.json",
+    "**/.snowflake/connections.toml",
+    "sftp-config.json",
+    ".ftpconfig",
+    "**/filezilla/sitemanager.xml",
+    "**/.filezilla/sitemanager.xml",
+    "**/filezilla/recentservers.xml",
+    "WinSCP.ini",
+    "rclone.conf",
+    // Key stores
+    "*.pkcs12",
+    "*.jceks",
+    "*.bcfks",
 ];

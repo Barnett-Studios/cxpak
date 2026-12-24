@@ -203,6 +203,91 @@ fn mcp_diff_omits_credential_files() {
     assert!(!text.contains(SECRET), "{text}");
 }
 
+#[test]
+fn mcp_diff_omits_a_capitalised_name_under_non_ascii_folders() {
+    let (_dir, root, repo) = repo();
+    write(&root, "src/lib.rs", "pub fn first_name() {}\n");
+    commit_all(&repo);
+    write(&root, "données/秘密/SECRETS.YML", &secret_body("capitals"));
+    write(&root, "src/lib.rs", "pub fn second_name() {}\n");
+    stage_all(&repo);
+
+    let text = mcp(&root, "cxpak_diff", json!({ "review": true }));
+    let result: Value = serde_json::from_str(&text).unwrap();
+
+    assert_eq!(result["review"]["changed_paths"], json!(["src/lib.rs"]));
+    assert!(!text.contains(SECRET), "{text}");
+}
+
+/// (scan root, credential file below it): the pattern's folder is partly or wholly the root's.
+const IN_TOOL_FOLDER: &[(&str, &str)] = &[
+    (".kube", "config"),
+    (".dbeaver", "credentials-config.json"),
+    (".docker", "config.json"),
+    (".config", "composer/auth.json"),
+    (".aws/sso", "cache/0a1b.json"),
+    ("etc/kubernetes", "admin.conf"),
+];
+
+/// A repository rooted at `folder` with a changed (or deleted) credential file and source file.
+fn tool_folder_repo(folder: &str, file: &str, delete: bool) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap().join(folder);
+    std::fs::create_dir_all(&root).unwrap();
+    let repo = git2::Repository::init(&root).unwrap();
+    write(&root, file, &secret_body("old"));
+    write(&root, "src/lib.rs", "pub fn first_name() {}\n");
+    commit_all(&repo);
+    if delete {
+        std::fs::remove_file(root.join(file)).unwrap();
+    } else {
+        write(&root, file, &secret_body("new"));
+    }
+    write(&root, "src/lib.rs", "pub fn second_name() {}\n");
+    stage_all(&repo);
+    (dir, root)
+}
+
+#[tokio::test]
+async fn no_diff_surface_shows_a_credential_file_from_inside_its_folder() {
+    for (folder, file) in IN_TOOL_FOLDER {
+        for delete in [false, true] {
+            let (_dir, root) = tool_folder_repo(folder, file, delete);
+            let (paths, text) = shown(&root, None);
+            assert_eq!(paths, ["src/lib.rs"], "{folder}/{file}");
+            assert!(!text.contains(SECRET), "{folder}/{file}: {text}");
+        }
+        let (_dir, root) = tool_folder_repo(folder, file, false);
+
+        let out = Command::new(env!("CARGO_BIN_EXE_cxpak"))
+            .args(["diff", "--tokens", "10k", "."])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let cli = String::from_utf8(out.stdout).unwrap();
+        assert!(cli.contains("second_name"), "{folder}: {cli}");
+
+        let mcp = mcp(&root, "cxpak_diff", json!({ "review": true }));
+
+        let index = build_index(&root).unwrap();
+        let router = cxpak::commands::serve::build_router_for_test(
+            Arc::new(RwLock::new(Arc::new(index))),
+            Arc::new(root),
+        );
+        let request = Request::builder().uri("/diff").body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let http = String::from_utf8(body.to_vec()).unwrap();
+        assert!(http.contains("src/lib.rs"), "{folder}: {http}");
+
+        for text in [cli, mcp, http] {
+            assert!(!text.contains(SECRET), "{folder}/{file}: {text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn http_diff_omits_credential_files() {
     let (_dir, root) = changed_repo();
