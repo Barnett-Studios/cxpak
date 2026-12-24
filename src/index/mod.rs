@@ -473,6 +473,7 @@ impl CodebaseIndex {
             embedding_index: None,
             dead_code_cache: Arc::new(OnceLock::new()),
             health_cache: Arc::new(OnceLock::new()),
+            scan_scope: None,
         };
         index.schema = crate::schema::detect::build_schema_index(&index);
         let restored = precomputed.is_some();

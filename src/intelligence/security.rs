@@ -49,6 +49,14 @@ pub struct ExposureEntry {
     pub exposure_score: f64,
 }
 
+/// A file of the repository that was not read because of its name.
+#[derive(Debug, Serialize)]
+pub struct SkippedCredentialFile {
+    pub path: String,
+    /// Always `credential_name`.
+    pub reason: &'static str,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SecuritySurface {
     pub unprotected_endpoints: Vec<UnprotectedEndpoint>,
@@ -56,6 +64,40 @@ pub struct SecuritySurface {
     pub secret_patterns: Vec<SecretPattern>,
     pub sql_injection_surface: Vec<SqlInjectionRisk>,
     pub exposure_scores: Vec<ExposureEntry>,
+    /// Sorted by path and never cut short.
+    pub skipped_credential_files: Vec<SkippedCredentialFile>,
+}
+
+// ---------------------------------------------------------------------------
+// Skipped credential files
+// ---------------------------------------------------------------------------
+
+/// Read at query time, so that files added or removed since indexing are reflected.
+fn skipped_credential_files(
+    index: &crate::core_graph::CodebaseIndex,
+    focus: Option<&str>,
+) -> Vec<SkippedCredentialFile> {
+    let Some(scope) = &index.scan_scope else {
+        return Vec::new();
+    };
+    let paths = crate::scanner::credential_files(&scope.root).unwrap_or_else(|e| {
+        eprintln!("cxpak: cannot list skipped credential files: {e}");
+        Vec::new()
+    });
+    paths
+        .into_iter()
+        .filter(|path| {
+            scope
+                .workspace
+                .as_deref()
+                .is_none_or(|ws| crate::scanner::path_starts_with_workspace(path, ws))
+                && focus.is_none_or(|prefix| path.starts_with(prefix))
+        })
+        .map(|path| SkippedCredentialFile {
+            path,
+            reason: "credential_name",
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +719,7 @@ pub fn build_security_surface(
     });
 
     SecuritySurface {
+        skipped_credential_files: skipped_credential_files(index, focus),
         unprotected_endpoints,
         input_validation_gaps,
         secret_patterns,

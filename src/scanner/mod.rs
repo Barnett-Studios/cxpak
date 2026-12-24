@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::OverrideBuilder;
 use ignore::{Match, WalkBuilder};
+use rayon::prelude::*;
 
 use defaults::{BUILTIN_IGNORES, CREDENTIAL_IGNORES};
 
@@ -60,8 +61,17 @@ pub fn is_credential_match(matcher: &Gitignore, path: &Path) -> bool {
         let real = ancestor.canonicalize().ok()?.join(rest);
         Some(real.components().collect::<PathBuf>())
     });
-    let real = real.filter(|real| *real != full);
-    let matched = [Some(&full), real.as_ref()]
+    is_credential_spelled(matcher, path, &full, real.as_deref())
+}
+
+/// Judges the absolute and the resolved spelling of `path`. Reads nothing from disk.
+fn is_credential_spelled(
+    matcher: &Gitignore,
+    path: &Path,
+    full: &Path,
+    real: Option<&Path>,
+) -> bool {
+    [Some(full), real.filter(|real| *real != full)]
         .into_iter()
         .flatten()
         .any(|spelling| {
@@ -73,8 +83,7 @@ pub fn is_credential_match(matcher: &Gitignore, path: &Path) -> bool {
                 .collect();
             is_credential_name(matcher, &unrooted)
                 || (spelling != path && is_credential_name(matcher, spelling))
-        });
-    matched
+        })
 }
 
 /// Paths, relative to `root`, that `diff` must not show: both names of a change whose old or new
@@ -108,6 +117,97 @@ pub fn credential_paths_in_diff(
         withheld.extend(names.map(|name| name.to_string_lossy().into_owned()));
     }
     Ok(withheld)
+}
+
+/// Credential files that belong to the repository at `root`, as sorted paths relative to it: in
+/// a git repository the tracked ones, including those of checked-out submodules and those an
+/// ignore rule covers; otherwise the ones [`Scanner::scan`] skips. `.cxpakignore` applies to
+/// both. No file is opened.
+pub fn credential_files(root: &Path) -> Result<Vec<String>, ScanError> {
+    let repo = if root.join(".git").exists() {
+        git2::Repository::open(root)
+    } else {
+        git2::Repository::discover(root)
+    };
+    let mut tracked = Vec::new();
+    let mut found = match repo.and_then(|repo| tracked_files(&repo, &mut tracked)) {
+        Ok(()) => tracked_credential_files(root, &tracked)?,
+        Err(_) => {
+            let mut skipped = Vec::new();
+            Scanner::new(root)?.walk(|_| true, &mut skipped)?;
+            skipped
+        }
+    };
+    found.sort();
+    // A conflicted path has one git index entry per side.
+    found.dedup();
+    Ok(found)
+}
+
+/// Appends the working-tree path of every file in the git index of `repo` and of its
+/// checked-out submodules, with whether git tracks it as a symlink.
+fn tracked_files(
+    repo: &git2::Repository,
+    files: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), git2::Error> {
+    let Some(workdir) = repo.workdir() else {
+        return Ok(());
+    };
+    let workdir = workdir
+        .canonicalize()
+        .map_err(|e| git2::Error::from_str(&e.to_string()))?;
+    for entry in repo.index()?.iter() {
+        let path = workdir.join(String::from_utf8_lossy(&entry.path).as_ref());
+        if entry.mode != u32::from(git2::FileMode::Commit) {
+            files.push((path, entry.mode == u32::from(git2::FileMode::Link)));
+        } else if let Ok(submodule) = git2::Repository::open(&path) {
+            tracked_files(&submodule, files)?;
+        }
+    }
+    Ok(())
+}
+
+/// The members of `tracked` under `root` that the scanner's credential rule skips.
+fn tracked_credential_files(
+    root: &Path,
+    tracked: &[(PathBuf, bool)],
+) -> Result<Vec<String>, ScanError> {
+    let matcher = build_credential_matcher(root).map_err(|e| ScanError::Override(e.to_string()))?;
+    let mut cxpak_ignore = GitignoreBuilder::new(root);
+    let file = root.join(".cxpakignore");
+    if file.is_file() {
+        if let Some(e) = cxpak_ignore.add(&file) {
+            return Err(ScanError::Override(e.to_string()));
+        }
+    }
+    let cxpak_ignore = cxpak_ignore
+        .build()
+        .map_err(|e| ScanError::Override(e.to_string()))?;
+    let real_root = root
+        .canonicalize()
+        .map_err(|e| ScanError::Walk(e.to_string()))?;
+    let full_root = std::path::absolute(root).map_err(|e| ScanError::Walk(e.to_string()))?;
+    Ok(tracked
+        .par_iter()
+        .filter_map(|(path, link)| Some((path.strip_prefix(&real_root).ok()?, *link)))
+        .filter(|&(rel, link)| {
+            let path = root.join(rel);
+            // Only a symlink has to be resolved on disk: git tracks no file below one.
+            let credential = if link {
+                is_credential_match(&matcher, &path)
+            } else {
+                let (full, real) = (full_root.join(rel), real_root.join(rel));
+                is_credential_name(&matcher, &path)
+                    || is_credential_spelled(&matcher, &path, &full, Some(&real))
+            };
+            credential
+                && !cxpak_ignore
+                    .matched_path_or_any_parents(rel, false)
+                    .is_ignore()
+                && path.symlink_metadata().is_ok_and(|meta| !meta.is_dir())
+        })
+        .map(|(rel, _)| rel.to_string_lossy().replace('\\', "/"))
+        .collect())
 }
 
 fn is_credential_name(matcher: &Gitignore, path: &Path) -> bool {
@@ -188,7 +288,7 @@ impl Scanner {
 
     /// Walk the repository and return all matching files, sorted by relative path.
     pub fn scan(&self) -> Result<Vec<ScannedFile>, ScanError> {
-        self.walk(|_| true)
+        self.walk(|_| true, &mut Vec::new())
     }
 
     /// The path to read in place of `path`: the file it resolves to, when [`Scanner::scan`]
@@ -199,17 +299,21 @@ impl Scanner {
             .root
             .join(real.strip_prefix(self.root.canonicalize().ok()?).ok()?);
         let target = wanted.clone();
-        let files = self.walk(move |entry| target.starts_with(entry)).ok()?;
+        let files = self
+            .walk(move |entry| target.starts_with(entry), &mut Vec::new())
+            .ok()?;
         files
             .iter()
             .any(|f| f.absolute_path == wanted)
             .then_some(wanted)
     }
 
-    /// [`Scanner::scan`], descending only into the entries `enter` accepts.
+    /// [`Scanner::scan`], descending only into the entries `enter` accepts. The relative paths of
+    /// the files skipped as credential material are appended to `skipped`.
     fn walk(
         &self,
         enter: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        skipped: &mut Vec<String>,
     ) -> Result<Vec<ScannedFile>, ScanError> {
         // Build override rules that exclude built-in patterns.
         // The `ignore` crate treats overrides as *include* rules; prefixing with `!`
@@ -272,20 +376,21 @@ impl Scanner {
 
             let absolute_path = entry.path().to_path_buf();
 
-            // Judged as a file: `src/credentials/mod.rs` is `mod.rs`, whatever its folder
-            // is called. The watcher shares this check.
-            if is_credential_match(&credential_matcher, &absolute_path) {
-                continue;
-            }
-
-            let language = detect_language(&absolute_path);
-
             // Compute relative path from root, normalised to forward slashes.
             let relative_path = absolute_path
                 .strip_prefix(&self.root)
                 .unwrap_or(&absolute_path)
                 .to_string_lossy()
                 .replace('\\', "/");
+
+            // Judged as a file: `src/credentials/mod.rs` is `mod.rs`, whatever its folder
+            // is called. The watcher shares this check.
+            if is_credential_match(&credential_matcher, &absolute_path) {
+                skipped.push(relative_path);
+                continue;
+            }
+
+            let language = detect_language(&absolute_path);
 
             let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
 
@@ -440,6 +545,23 @@ pub fn detect_language(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credential_files_of_a_subfolder_root_are_relative_to_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::create_dir(dir.path().join("web")).unwrap();
+        let mut index = repo.index().unwrap();
+        for name in ["deploy_key", "web/id_rsa"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+            index.add_path(std::path::Path::new(name)).unwrap();
+        }
+        index.write().unwrap();
+
+        let found = super::credential_files(&dir.path().join("web")).unwrap();
+
+        assert_eq!(found, ["id_rsa"]);
+    }
+
     use super::*;
     use std::fs;
 

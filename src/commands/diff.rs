@@ -1010,6 +1010,7 @@ mod tests {
                 secret_patterns: vec![],
                 sql_injection_surface: vec![],
                 exposure_scores: vec![],
+                skipped_credential_files: vec![],
             },
             omissions: vec![Omission {
                 expected_file: "tests/svc_test.rs".to_string(),
@@ -1083,6 +1084,7 @@ mod tests {
                 secret_patterns: vec![],
                 sql_injection_surface: vec![],
                 exposure_scores: vec![],
+                skipped_credential_files: vec![],
             },
             omissions,
         };
@@ -1245,6 +1247,7 @@ mod tests {
                     interpolation_type: "format".to_string(),
                 }],
                 exposure_scores: vec![],
+                skipped_credential_files: vec![],
             },
             omissions: vec![],
         };
@@ -1307,6 +1310,7 @@ mod tests {
                 }],
                 sql_injection_surface: vec![],
                 exposure_scores: vec![],
+                skipped_credential_files: vec![],
             },
             omissions: vec![],
         };
