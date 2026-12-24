@@ -241,6 +241,8 @@ Request parameters of the `cxpak/*` methods (all optional unless the method need
 | `cxpak/securitySurface` | `focus` |
 | `cxpak/dataFlow` | `symbol` (required), `sink`, `depth`, `focus` |
 
+`params` may be left out, `null` or `{}`. `limit` is a whole number from 0 to 2^64-1: 0 returns no entries and a number above the total returns all of them; a negative or fractional number, or a larger one such as `1e30`, is an error.
+
 `cxpak/callGraph` and `cxpak/deadCode` return at most 128 KiB of entries. A cut response adds `truncated`, `omitted` and `hint`.
 
 On MCP, a declared parameter of the wrong type is an error, except `tokens`: an unparseable value selects the default budget. MCP `call_graph` with an unknown `target` is an error.

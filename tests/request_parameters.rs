@@ -570,22 +570,51 @@ fn no_effect(
     (clean(changed) == first).then(|| format!("no effect: {first:.200}"))
 }
 
+/// The JSON-RPC response of the language server to one request, sent to a
+/// registered method name. `None` sends no `params` member.
+fn over_lsp(
+    index: &std::sync::Arc<CodebaseIndex>,
+    root: &std::path::Path,
+    method: &'static str,
+    params: Option<Value>,
+) -> Value {
+    use tower::{Service, ServiceExt};
+    use tower_lsp::jsonrpc::Request;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let shared = std::sync::Arc::new(std::sync::RwLock::new(index.clone()));
+        let (mut service, _socket) =
+            cxpak::lsp::build_service(shared, std::sync::Arc::new(root.to_path_buf()));
+        let initialize = Request::build("initialize")
+            .params(json!({"capabilities": {}}))
+            .id(1)
+            .finish();
+        service
+            .ready()
+            .await
+            .unwrap()
+            .call(initialize)
+            .await
+            .unwrap();
+        let mut request = Request::build(method).id(2);
+        if let Some(params) = params {
+            request = request.params(params);
+        }
+        let response = service.ready().await.unwrap().call(request.finish()).await;
+        serde_json::to_value(response.unwrap().unwrap()).unwrap()
+    })
+}
+
 #[test]
 fn every_declared_lsp_parameter_has_a_handler() {
-    use cxpak::lsp::methods::{handle_custom_method, LSP_PARAMS};
+    use cxpak::lsp::methods::LSP_PARAMS;
     let dir = repo();
-    let idx = rich_index(dir.path());
+    let idx = std::sync::Arc::new(rich_index(dir.path()));
     let mut ignored = Vec::new();
     for (method, names) in LSP_PARAMS {
         for name in names.iter() {
             let (base, changed) = probe(method, name);
-            let run = |params| {
-                format!(
-                    "{:?}",
-                    handle_custom_method(method, params, &idx, dir.path())
-                        .map(|v| v.map(|v| v.to_string()))
-                )
-            };
+            let run = |params| over_lsp(&idx, dir.path(), method, Some(params)).to_string();
             if let Some(why) = no_effect(dir.path(), run, base, changed) {
                 ignored.push(format!("{method} {name}: {why}"));
             }
@@ -677,16 +706,23 @@ fn every_declared_mcp_parameter_has_an_effect() {
             let (base, changed) = mcp_probe(cap.id, name);
             let run = |mut args: Value| {
                 args["op"] = json!(cap.id);
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": cap.intent.tool_name(), "arguments": args},
+                });
                 let snapshot = std::sync::Arc::new(std::sync::RwLock::new(Some(earlier.clone())));
-                cxpak::commands::serve::handle_tool_call(
-                    None,
-                    cap.intent.tool_name(),
-                    &args,
-                    &idx,
+                let mut response = Vec::new();
+                cxpak::commands::serve::mcp_stdio_loop_with_io(
                     dir.path(),
+                    &idx,
                     &snapshot,
+                    format!("{request}\n").as_bytes(),
+                    &mut response,
                 )
-                .to_string()
+                .unwrap();
+                String::from_utf8(response).unwrap()
             };
             if let Some(why) = no_effect(dir.path(), run, base, changed) {
                 ignored.push(format!("{} {name}: {why}", cap.id));
@@ -790,4 +826,64 @@ fn mcp_trace_focus_narrows_symbol_matches() {
     };
     assert_eq!(matches(None), FILES.len());
     assert_eq!(matches(Some(FILES[3])), 1);
+}
+
+#[test]
+fn every_method_answers_without_params_as_with_an_empty_object() {
+    let dir = repo();
+    let idx = std::sync::Arc::new(rich_index(dir.path()));
+    let timestamp = regex::Regex::new(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|\+\d\d:\d\d)?").unwrap();
+    for (method, _) in cxpak::lsp::methods::LSP_PARAMS {
+        let answer = |params| {
+            let _ = std::fs::remove_dir_all(dir.path().join(".cxpak"));
+            let response = over_lsp(&idx, dir.path(), method, params).to_string();
+            timestamp.replace_all(&response, "<time>").into_owned()
+        };
+        let empty = answer(Some(json!({})));
+        assert_eq!(answer(None), empty, "{method} without params");
+        assert_eq!(answer(Some(Value::Null)), empty, "{method} with null");
+    }
+}
+
+#[test]
+fn limit_edges_over_the_language_server() {
+    let dir = repo();
+    let idx = std::sync::Arc::new(rich_index(dir.path()));
+    for (method, base, list) in [
+        ("cxpak/deadCode", json!({}), "dead_symbols"),
+        ("cxpak/search", json!({"pattern": "src"}), "matches"),
+        (
+            "cxpak/retrieval",
+            json!({"op": "search", "query": "helper"}),
+            "hits",
+        ),
+    ] {
+        let ask = |limit: Value| {
+            let mut params = base.clone();
+            params["limit"] = limit;
+            over_lsp(&idx, dir.path(), method, Some(params))
+        };
+        let count = |limit: Value| {
+            let got = ask(limit);
+            got["result"][list]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method}: {got}"))
+                .len()
+        };
+        let all = count(json!(u64::MAX));
+        assert!(all > 1, "{method} fixture needs more than one entry");
+        assert_eq!(count(json!(0)), 0, "{method}");
+        assert_eq!(count(json!(1)), 1, "{method}");
+        assert_eq!(count(json!(all)), all, "{method}");
+        assert_eq!(count(json!(all + 1)), all, "{method}");
+        for invalid in [json!(-1), json!(1e30), json!(1.5)] {
+            let got = ask(invalid.clone());
+            assert!(
+                got["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("`limit`")),
+                "{method} {invalid}: {got}"
+            );
+        }
+    }
 }
