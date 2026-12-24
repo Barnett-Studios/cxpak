@@ -92,6 +92,9 @@ impl RubyLanguage {
     /// for all subsequent `method` nodes in the same scope.  A bare `public`
     /// resets it.  If a call has arguments (e.g. `private :foo, :bar`) the
     /// named methods are marked Private but `current_vis` is unchanged.
+    ///
+    /// Classes and modules nest without bound, so each open body is a frame on
+    /// a heap stack holding its remaining children and its visibility.
     fn walk_body(
         body_node: &tree_sitter::Node,
         source_bytes: &[u8],
@@ -99,9 +102,13 @@ impl RubyLanguage {
         imports: &mut Vec<Import>,
         exports: &mut Vec<Export>,
     ) {
-        let mut current_vis = Visibility::Public;
-        let mut cursor = body_node.walk();
-        for child in body_node.children(&mut cursor) {
+        let mut frames = vec![Self::body_frame(body_node)];
+        while let Some((children, current_vis)) = frames.last_mut() {
+            let Some(child) = children.next() else {
+                frames.pop();
+                continue;
+            };
+            let mut nested = None;
             match child.kind() {
                 "method" => {
                     let name = Self::extract_name(&child, source_bytes);
@@ -109,7 +116,7 @@ impl RubyLanguage {
                     let body = Self::extract_fn_body(&child, source_bytes);
                     let start_line = child.start_position().row + 1;
                     let end_line = child.end_position().row + 1;
-                    if current_vis == Visibility::Public {
+                    if *current_vis == Visibility::Public {
                         exports.push(Export {
                             name: name.clone(),
                             kind: SymbolKind::Method,
@@ -150,10 +157,10 @@ impl RubyLanguage {
                 // NOT as a `call` node.  Handle it here.
                 "identifier" => match Self::node_text(&child, source_bytes) {
                     "private" | "protected" => {
-                        current_vis = Visibility::Private;
+                        *current_vis = Visibility::Private;
                     }
                     "public" => {
-                        current_vis = Visibility::Public;
+                        *current_vis = Visibility::Public;
                     }
                     _ => {}
                 },
@@ -167,10 +174,10 @@ impl RubyLanguage {
                     if !has_args {
                         match method_name.as_str() {
                             "private" | "protected" => {
-                                current_vis = Visibility::Private;
+                                *current_vis = Visibility::Private;
                             }
                             "public" => {
-                                current_vis = Visibility::Public;
+                                *current_vis = Visibility::Public;
                             }
                             _ => {}
                         }
@@ -179,7 +186,7 @@ impl RubyLanguage {
                     // we do NOT change current_vis — the caller's default stands.
                 }
                 "class" => {
-                    // Nested class — recurse
+                    // Nested class
                     let name = Self::extract_name(&child, source_bytes);
                     let signature = Self::first_line(&child, source_bytes);
                     let body = Self::node_text(&child, source_bytes).to_string();
@@ -198,9 +205,7 @@ impl RubyLanguage {
                         start_line,
                         end_line,
                     });
-                    if let Some(nested_body) = child.child_by_field_name("body") {
-                        Self::walk_body(&nested_body, source_bytes, symbols, imports, exports);
-                    }
+                    nested = child.child_by_field_name("body");
                 }
                 "module" => {
                     let name = Self::extract_name(&child, source_bytes);
@@ -221,13 +226,23 @@ impl RubyLanguage {
                         start_line,
                         end_line,
                     });
-                    if let Some(nested_body) = child.child_by_field_name("body") {
-                        Self::walk_body(&nested_body, source_bytes, symbols, imports, exports);
-                    }
+                    nested = child.child_by_field_name("body");
                 }
                 _ => {}
             }
+            if let Some(nested_body) = nested {
+                frames.push(Self::body_frame(&nested_body));
+            }
         }
+    }
+
+    /// The traversal state of a class or module body not yet visited.
+    fn body_frame<'t>(
+        body_node: &tree_sitter::Node<'t>,
+    ) -> (std::vec::IntoIter<tree_sitter::Node<'t>>, Visibility) {
+        let mut cursor = body_node.walk();
+        let children: Vec<_> = body_node.children(&mut cursor).collect();
+        (children.into_iter(), Visibility::Public)
     }
 }
 

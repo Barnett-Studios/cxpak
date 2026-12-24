@@ -190,19 +190,38 @@ fn get_child_by_kind<'a>(
     None
 }
 
+/// Visit `root` and its descendants in pre-order; `visit` returns whether to
+/// descend into the node it was given. The walk is driven by a tree cursor, so
+/// its stack use does not grow with the nesting depth of the source.
+fn walk_preorder<'t>(
+    root: &tree_sitter::Node<'t>,
+    mut visit: impl FnMut(tree_sitter::Node<'t>) -> bool,
+) {
+    let mut cursor = root.walk();
+    loop {
+        if visit(cursor.node()) && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
 fn collect_calls_recursive(
     node: &tree_sitter::Node,
     source: &[u8],
     call_kinds: &[&str],
     calls: &mut Vec<String>,
 ) {
-    if call_kinds.contains(&node.kind()) {
-        extract_call_name(node, source, calls);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_calls_recursive(&child, source, call_kinds, calls);
-    }
+    walk_preorder(node, |node| {
+        if call_kinds.contains(&node.kind()) {
+            extract_call_name(&node, source, calls);
+        }
+        true
+    });
 }
 
 fn extract_call_name(node: &tree_sitter::Node, source: &[u8], calls: &mut Vec<String>) {
@@ -296,18 +315,15 @@ fn find_and_collect(
     call_kinds: &[&str],
     calls: &mut Vec<String>,
 ) {
-    if func_kinds.contains(&node.kind()) {
-        let name = extract_func_name(node, source);
-        if name.as_deref() == Some(symbol_name) {
-            collect_calls_recursive(node, source, call_kinds, calls);
-            return;
+    walk_preorder(node, |node| {
+        let found = func_kinds.contains(&node.kind())
+            && extract_func_name(&node, source).as_deref() == Some(symbol_name);
+        if found {
+            collect_calls_recursive(&node, source, call_kinds, calls);
         }
-    }
-    // For impl blocks, class bodies, etc. — recurse to find methods
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        find_and_collect(&child, source, symbol_name, func_kinds, call_kinds, calls);
-    }
+        // For impl blocks, class bodies, etc. — descend to find methods
+        !found
+    });
 }
 
 /// Extract the function/method name from a function definition node.
@@ -335,18 +351,16 @@ fn extract_func_name(node: &tree_sitter::Node, source: &[u8]) -> Option<String> 
     None
 }
 
-/// Recursively find the first `identifier` in a declarator chain.
+/// Find the first `identifier`, in pre-order, in a declarator chain.
 fn find_identifier_deep(node: &tree_sitter::Node, source: &[u8]) -> Option<String> {
-    if node.kind() == "identifier" {
-        return Some(node.utf8_text(source).unwrap_or("").to_string());
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(name) = find_identifier_deep(&child, source) {
-            return Some(name);
+    let mut found = None;
+    walk_preorder(node, |node| {
+        if found.is_none() && node.kind() == "identifier" {
+            found = Some(node.utf8_text(source).unwrap_or("").to_string());
         }
-    }
-    None
+        found.is_none()
+    });
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -779,89 +793,93 @@ fn clojure_require_spec(
 ) {
     use crate::parser::languages::clojure::ClojureLanguage as Clj;
 
-    let join = |name: &str| {
-        if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}.{name}")
-        }
-    };
-    if spec.kind() == "sym_lit" {
-        let name = Clj::node_text(spec, source);
-        if !name.is_empty() {
-            scope.namespaces.insert(join(name));
-        }
-        return;
-    }
-    if !matches!(spec.kind(), "vec_lit" | "list_lit") {
-        return;
-    }
-    let fields = clojure_forms(spec);
-    let Some(ns_sym) = fields.first() else {
-        return;
-    };
-    let ns_text = Clj::node_text(ns_sym, source);
-    if ns_text.is_empty() || ns_text.starts_with(':') {
-        return;
-    }
-    let req_ns = join(ns_text);
-    // `[a [b …] c]`: the second element is a spec, not an option keyword.
-    if fields
-        .get(1)
-        .is_some_and(|f| f.kind() != "kwd_lit" && !f.kind().ends_with("meta_lit"))
-    {
-        for sub in fields.iter().skip(1) {
-            clojure_require_spec(sub, source, &req_ns, scope);
-        }
-        return;
-    }
-    scope.namespaces.insert(req_ns.clone());
-    let mut renames: Vec<(String, String)> = Vec::new();
-    let mut i = 1;
-    while i < fields.len() {
-        let value = fields.get(i + 1);
-        match Clj::node_text(&fields[i], source) {
-            ":as" => {
-                if let Some(alias) = value.map(|v| Clj::node_text(v, source)) {
-                    if !alias.is_empty() {
-                        scope.aliases.insert(alias.to_string(), req_ns.clone());
-                    }
-                }
-                i += 2;
+    let mut stack = vec![(*spec, prefix.to_string())];
+    while let Some((spec, prefix)) = stack.pop() {
+        let spec = &spec;
+        let join = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}.{name}")
             }
-            ":refer" | ":only" => {
-                if let Some(v) = value.filter(|v| v.kind() == "vec_lit") {
-                    for r in clojure_forms(v) {
-                        let name = Clj::node_text(&r, source);
-                        if !name.is_empty() && !name.starts_with(':') {
-                            scope
-                                .refers
-                                .insert(name.to_string(), format!("{req_ns}/{name}"));
+        };
+        if spec.kind() == "sym_lit" {
+            let name = Clj::node_text(spec, source);
+            if !name.is_empty() {
+                scope.namespaces.insert(join(name));
+            }
+            continue;
+        }
+        if !matches!(spec.kind(), "vec_lit" | "list_lit") {
+            continue;
+        }
+        let fields = clojure_forms(spec);
+        let Some(ns_sym) = fields.first() else {
+            continue;
+        };
+        let ns_text = Clj::node_text(ns_sym, source);
+        if ns_text.is_empty() || ns_text.starts_with(':') {
+            continue;
+        }
+        let req_ns = join(ns_text);
+        // `[a [b …] c]`: the second element is a spec, not an option keyword.
+        if fields
+            .get(1)
+            .is_some_and(|f| f.kind() != "kwd_lit" && !f.kind().ends_with("meta_lit"))
+        {
+            for sub in fields.iter().skip(1).rev() {
+                stack.push((*sub, req_ns.clone()));
+            }
+            continue;
+        }
+        scope.namespaces.insert(req_ns.clone());
+        let mut renames: Vec<(String, String)> = Vec::new();
+        let mut i = 1;
+        while i < fields.len() {
+            let value = fields.get(i + 1);
+            match Clj::node_text(&fields[i], source) {
+                ":as" => {
+                    if let Some(alias) = value.map(|v| Clj::node_text(v, source)) {
+                        if !alias.is_empty() {
+                            scope.aliases.insert(alias.to_string(), req_ns.clone());
                         }
                     }
+                    i += 2;
                 }
-                i += 2;
-            }
-            ":rename" => {
-                if let Some(v) = value.filter(|v| v.kind() == "map_lit") {
-                    for pair in clojure_forms(v).chunks(2).filter(|p| p.len() == 2) {
-                        renames.push((
-                            Clj::node_text(&pair[0], source).to_string(),
-                            Clj::node_text(&pair[1], source).to_string(),
-                        ));
+                ":refer" | ":only" => {
+                    if let Some(v) = value.filter(|v| v.kind() == "vec_lit") {
+                        for r in clojure_forms(v) {
+                            let name = Clj::node_text(&r, source);
+                            if !name.is_empty() && !name.starts_with(':') {
+                                scope
+                                    .refers
+                                    .insert(name.to_string(), format!("{req_ns}/{name}"));
+                            }
+                        }
                     }
+                    i += 2;
                 }
-                i += 2;
+                ":rename" => {
+                    if let Some(v) = value.filter(|v| v.kind() == "map_lit") {
+                        for pair in clojure_forms(v).chunks(2).filter(|p| p.len() == 2) {
+                            renames.push((
+                                Clj::node_text(&pair[0], source).to_string(),
+                                Clj::node_text(&pair[1], source).to_string(),
+                            ));
+                        }
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
             }
-            _ => i += 1,
         }
-    }
-    for (orig, new) in renames {
-        let qualified = format!("{req_ns}/{orig}");
-        if scope.refers.get(&orig) == Some(&qualified) {
-            scope.refers.remove(&orig);
+        for (orig, new) in renames {
+            let qualified = format!("{req_ns}/{orig}");
+            if scope.refers.get(&orig) == Some(&qualified) {
+                scope.refers.remove(&orig);
+            }
+            scope.refers.insert(new, format!("{req_ns}/{orig}"));
         }
-        scope.refers.insert(new, format!("{req_ns}/{orig}"));
     }
 }
 
@@ -898,47 +916,69 @@ fn clojure_is_namespace_shaped(alias: &str) -> bool {
             .is_some_and(char::is_lowercase)
 }
 
-/// Add every name a binding target introduces to `bound`. Map targets bind
-/// their plain keys, `:keys`/`:strs`/`:syms` vectors and `:as`; `:or`
-/// defaults are expressions and are scanned for calls instead.
+/// The names bound at a point of a Clojure walk.
 #[cfg(feature = "lang-clojure")]
-fn clojure_bind_symbols(
-    node: &tree_sitter::Node,
+type CljShadow = std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>;
+
+/// One pending step of [`collect_clojure_call_heads`]. Steps run depth-first in
+/// the order they are queued, so a binding is visible to every later step that
+/// shares its environment.
+#[cfg(feature = "lang-clojure")]
+enum CljStep<'t> {
+    /// Collect the call heads under a form.
+    Heads(tree_sitter::Node<'t>, CljShadow),
+    /// Add the names a binding target introduces to the environment.
+    Bind(tree_sitter::Node<'t>, CljShadow),
+    /// Visit a `[target expr …]` binding vector.
+    Bindings(tree_sitter::Node<'t>, CljShadow),
+    /// Visit a method signature or impl inside a protocol/record form.
+    Method(tree_sitter::Node<'t>, CljShadow),
+}
+
+/// A new environment holding the names of `shadow`.
+#[cfg(feature = "lang-clojure")]
+fn clojure_child_env(shadow: &CljShadow) -> CljShadow {
+    std::rc::Rc::new(std::cell::RefCell::new(shadow.borrow().clone()))
+}
+
+/// Add the name a binding target introduces to `bound`, queueing its parts. Map
+/// targets bind their plain keys, `:keys`/`:strs`/`:syms` vectors and `:as`;
+/// `:or` defaults are expressions and are scanned for calls instead.
+#[cfg(feature = "lang-clojure")]
+fn clojure_bind_symbols<'t>(
+    node: tree_sitter::Node<'t>,
     source: &[u8],
-    scope: &ClojureScope,
-    bound: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+    bound: CljShadow,
+    next: &mut Vec<CljStep<'t>>,
 ) {
     use crate::parser::languages::clojure::ClojureLanguage as Clj;
 
     match node.kind() {
         "sym_lit" => {
-            bound.insert(clojure_sym_name(node, source));
+            bound.borrow_mut().insert(clojure_sym_name(&node, source));
         }
         "map_lit" => {
-            for pair in clojure_forms(node).chunks(2).filter(|p| p.len() == 2) {
-                let (key, value) = (&pair[0], &pair[1]);
-                let key_text = Clj::node_text(key, source);
+            for pair in clojure_forms(&node).chunks(2).filter(|p| p.len() == 2) {
+                let (key, value) = (pair[0], pair[1]);
+                let key_text = Clj::node_text(&key, source);
                 match key_text {
                     ":or" => {
-                        for default in clojure_forms(value).iter().skip(1).step_by(2) {
-                            collect_clojure_call_heads(default, source, scope, bound, out);
+                        for default in clojure_forms(&value).into_iter().skip(1).step_by(2) {
+                            next.push(CljStep::Heads(default, bound.clone()));
                         }
                     }
                     _ if clojure_is_binding_vector_key(key_text) => {
-                        clojure_bind_symbols(value, source, scope, bound, out)
+                        next.push(CljStep::Bind(value, bound.clone()))
                     }
-                    ":as" => clojure_bind_symbols(value, source, scope, bound, out),
-                    _ if key.kind() != "kwd_lit" => {
-                        clojure_bind_symbols(key, source, scope, bound, out)
-                    }
+                    ":as" => next.push(CljStep::Bind(value, bound.clone())),
+                    _ if key.kind() != "kwd_lit" => next.push(CljStep::Bind(key, bound.clone())),
                     _ => {}
                 }
             }
         }
         _ => {
-            for c in clojure_forms(node) {
-                clojure_bind_symbols(&c, source, scope, bound, out);
+            for c in clojure_forms(&node) {
+                next.push(CljStep::Bind(c, bound.clone()));
             }
         }
     }
@@ -978,56 +1018,52 @@ const CLJ_IMPL_HEADS: &[&str] = &[
     "letfn",
 ];
 
-/// Visit a `[target expr …]` binding vector in order: each expr is scanned
-/// with the bindings made so far, then its target joins `bound`. `:let`
-/// modifiers recurse; other keyword modifiers (`:when`, `:while`) carry a
-/// plain expression.
+/// Queue a `[target expr …]` binding vector in order: each expr is scanned with
+/// the bindings made so far, then its target joins `bound`. `:let` modifiers
+/// nest; other keyword modifiers (`:when`, `:while`) carry a plain expression.
 #[cfg(feature = "lang-clojure")]
-fn collect_clojure_bindings(
-    vec: &tree_sitter::Node,
+fn collect_clojure_bindings<'t>(
+    vec: tree_sitter::Node<'t>,
     source: &[u8],
-    scope: &ClojureScope,
-    bound: &mut std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+    bound: CljShadow,
+    next: &mut Vec<CljStep<'t>>,
 ) {
     use crate::parser::languages::clojure::ClojureLanguage as Clj;
 
-    for pair in clojure_forms(vec).chunks(2) {
-        let target = &pair[0];
-        let Some(value) = pair.get(1) else {
+    for pair in clojure_forms(&vec).chunks(2) {
+        let target = pair[0];
+        let Some(&value) = pair.get(1) else {
             break;
         };
         if target.kind() == "kwd_lit" {
-            if Clj::node_text(target, source) == ":let" && value.kind() == "vec_lit" {
-                collect_clojure_bindings(value, source, scope, bound, out);
+            if Clj::node_text(&target, source) == ":let" && value.kind() == "vec_lit" {
+                next.push(CljStep::Bindings(value, bound.clone()));
             } else {
-                collect_clojure_call_heads(value, source, scope, bound, out);
+                next.push(CljStep::Heads(value, bound.clone()));
             }
             continue;
         }
-        collect_clojure_call_heads(value, source, scope, bound, out);
-        clojure_bind_symbols(target, source, scope, bound, out);
+        next.push(CljStep::Heads(value, bound.clone()));
+        next.push(CljStep::Bind(target, bound.clone()));
     }
 }
 
 /// Scan `body` nodes with `params` (a vector literal) shadowing local names.
 #[cfg(feature = "lang-clojure")]
-fn collect_clojure_with_params(
-    params: &tree_sitter::Node,
-    body: &[tree_sitter::Node],
-    source: &[u8],
-    scope: &ClojureScope,
-    shadow: &std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+fn collect_clojure_with_params<'t>(
+    params: tree_sitter::Node<'t>,
+    body: &[tree_sitter::Node<'t>],
+    shadow: &CljShadow,
+    next: &mut Vec<CljStep<'t>>,
 ) {
-    let mut inner = shadow.clone();
-    clojure_bind_symbols(params, source, scope, &mut inner, out);
-    for n in body {
-        collect_clojure_call_heads(n, source, scope, &inner, out);
+    let inner = clojure_child_env(shadow);
+    next.push(CljStep::Bind(params, inner.clone()));
+    for &n in body {
+        next.push(CljStep::Heads(n, inner.clone()));
     }
 }
 
-/// Recursively collect the callee name of every `list_lit` under `node`,
+/// Collect the callee name of every `list_lit` under `node`,
 /// qualified to `ns/name` form (see [`extract_clojure_calls_by_symbol`] for
 /// the resolution rules). `shadow` holds names bound by an enclosing
 /// parameter vector or `let`-style binding: a head in it is a local value,
@@ -1040,6 +1076,32 @@ fn collect_clojure_call_heads(
     shadow: &std::collections::HashSet<String>,
     out: &mut Vec<String>,
 ) {
+    let env = std::rc::Rc::new(std::cell::RefCell::new(shadow.clone()));
+    let mut stack = vec![CljStep::Heads(*node, env)];
+    let mut next = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            CljStep::Heads(node, env) => {
+                clojure_scan_form(node, source, scope, env, out, &mut next)
+            }
+            CljStep::Bind(node, env) => clojure_bind_symbols(node, source, env, &mut next),
+            CljStep::Bindings(vec, env) => collect_clojure_bindings(vec, source, env, &mut next),
+            CljStep::Method(node, env) => collect_clojure_method_body(node, env, &mut next),
+        }
+        stack.extend(next.drain(..).rev());
+    }
+}
+
+/// Record the callee of one form and queue the forms under it.
+#[cfg(feature = "lang-clojure")]
+fn clojure_scan_form<'t>(
+    node: tree_sitter::Node<'t>,
+    source: &[u8],
+    scope: &ClojureScope,
+    shadow: CljShadow,
+    out: &mut Vec<String>,
+    next: &mut Vec<CljStep<'t>>,
+) {
     use crate::parser::languages::clojure::ClojureLanguage as Clj;
 
     match node.kind() {
@@ -1047,11 +1109,11 @@ fn collect_clojure_call_heads(
         "quoting_lit" => return,
         // Syntax-quote is data too, except what is unquoted inside it.
         "syn_quoting_lit" => {
-            let mut stack = clojure_forms(node);
+            let mut stack = clojure_forms(&node);
             while let Some(n) = stack.pop() {
                 if matches!(n.kind(), "unquoting_lit" | "unquote_splicing_lit") {
                     for c in clojure_forms(&n) {
-                        collect_clojure_call_heads(&c, source, scope, shadow, out);
+                        next.push(CljStep::Heads(c, shadow.clone()));
                     }
                 } else {
                     stack.extend(clojure_forms(&n));
@@ -1061,20 +1123,20 @@ fn collect_clojure_call_heads(
         }
         "list_lit" => {}
         _ => {
-            for c in clojure_forms(node) {
-                collect_clojure_call_heads(&c, source, scope, shadow, out);
+            for c in clojure_forms(&node) {
+                next.push(CljStep::Heads(c, shadow.clone()));
             }
             return;
         }
     }
 
-    let children = clojure_forms(node);
+    let children = clojure_forms(&node);
     let Some(head_node) = children.first() else {
         return;
     };
     // `([params] body…)`: one arity clause of a multi-arity fn or method.
     if head_node.kind() == "vec_lit" {
-        collect_clojure_with_params(head_node, &children[1..], source, scope, shadow, out);
+        collect_clojure_with_params(*head_node, &children[1..], &shadow, next);
         return;
     }
     let head = if head_node.kind() == "sym_lit" {
@@ -1090,21 +1152,25 @@ fn collect_clojure_call_heads(
             for (i, c) in children.iter().enumerate().skip(1) {
                 let is_test = i >= 2 && i % 2 == 0 && i + 1 < children.len();
                 if !is_test {
-                    collect_clojure_call_heads(c, source, scope, shadow, out);
+                    next.push(CljStep::Heads(*c, shadow.clone()));
                 }
             }
             return;
         }
         h if CLJ_LET_HEADS.contains(&h) => {
-            let mut bound = shadow.clone();
+            let bound = clojure_child_env(&shadow);
             let mut rest = children.iter().skip(1);
             if let Some(bindings) = rest.next().filter(|b| b.kind() == "vec_lit") {
-                collect_clojure_bindings(bindings, source, scope, &mut bound, out);
+                next.push(CljStep::Bindings(*bindings, bound.clone()));
                 // `if-let`/`if-some` bind for the then form only.
                 let conditional = matches!(h, "if-let" | "if-some");
                 for (i, n) in rest.enumerate() {
-                    let env = if conditional && i > 0 { shadow } else { &bound };
-                    collect_clojure_call_heads(n, source, scope, env, out);
+                    let env = if conditional && i > 0 {
+                        &shadow
+                    } else {
+                        &bound
+                    };
+                    next.push(CljStep::Heads(*n, env.clone()));
                 }
                 return;
             }
@@ -1114,58 +1180,52 @@ fn collect_clojure_call_heads(
             let named = matches!(h, "fn" | "fn*")
                 .then(|| children.get(1).filter(|c| c.kind() == "sym_lit"))
                 .flatten();
-            let mut named_shadow;
             let shadow = match named {
                 Some(name) => {
-                    named_shadow = shadow.clone();
-                    named_shadow.insert(clojure_sym_name(name, source));
-                    &named_shadow
+                    let named_shadow = clojure_child_env(&shadow);
+                    named_shadow
+                        .borrow_mut()
+                        .insert(clojure_sym_name(name, source));
+                    named_shadow
                 }
                 None => shadow,
             };
             if let Some(i) = children.iter().position(|c| c.kind() == "vec_lit") {
                 for n in &children[1..i] {
-                    collect_clojure_call_heads(n, source, scope, shadow, out);
+                    next.push(CljStep::Heads(*n, shadow.clone()));
                 }
-                collect_clojure_with_params(
-                    &children[i],
-                    &children[i + 1..],
-                    source,
-                    scope,
-                    shadow,
-                    out,
-                );
+                collect_clojure_with_params(children[i], &children[i + 1..], &shadow, next);
                 return;
             }
             // Multi-arity: arity-clause lists carry their own params.
             for n in &children[1..] {
-                collect_clojure_call_heads(n, source, scope, shadow, out);
+                next.push(CljStep::Heads(*n, shadow.clone()));
             }
             return;
         }
         h if CLJ_IMPL_HEADS.contains(&h) => {
-            let mut inner = shadow.clone();
+            let inner = clojure_child_env(&shadow);
             if h == "letfn" {
                 if let Some(fns) = children.get(1).filter(|c| c.kind() == "vec_lit") {
                     for f in clojure_forms(fns) {
                         if let Some(name) = clojure_forms(&f).first() {
-                            inner.insert(clojure_sym_name(name, source));
+                            inner.borrow_mut().insert(clojure_sym_name(name, source));
                         }
                     }
                     for f in clojure_forms(fns) {
-                        collect_clojure_method_body(&f, source, scope, &inner, out);
+                        next.push(CljStep::Method(f, inner.clone()));
                     }
                     for n in &children[2..] {
-                        collect_clojure_call_heads(n, source, scope, &inner, out);
+                        next.push(CljStep::Heads(*n, inner.clone()));
                     }
                     return;
                 }
             }
             for n in &children[1..] {
                 if n.kind() == "list_lit" {
-                    collect_clojure_method_body(n, source, scope, &inner, out);
+                    next.push(CljStep::Method(*n, inner.clone()));
                 } else {
-                    collect_clojure_call_heads(n, source, scope, &inner, out);
+                    next.push(CljStep::Heads(*n, inner.clone()));
                 }
             }
             return;
@@ -1182,7 +1242,7 @@ fn collect_clojure_call_heads(
                     out.push(head.to_string());
                 }
             }
-        } else if !shadow.contains(head) {
+        } else if !shadow.borrow().contains(head) {
             if scope.locals.contains(head) {
                 out.push(Clj::qualify(&scope.ns, head));
             }
@@ -1192,7 +1252,7 @@ fn collect_clojure_call_heads(
         }
     }
     for c in &children {
-        collect_clojure_call_heads(c, source, scope, shadow, out);
+        next.push(CljStep::Heads(*c, shadow.clone()));
     }
 }
 
@@ -1200,14 +1260,12 @@ fn collect_clojure_call_heads(
 /// `(name [params] body…)` or `(name ([params] body…) …)`. The name is not a
 /// call; the params shadow locals in the body.
 #[cfg(feature = "lang-clojure")]
-fn collect_clojure_method_body(
-    method: &tree_sitter::Node,
-    source: &[u8],
-    scope: &ClojureScope,
-    shadow: &std::collections::HashSet<String>,
-    out: &mut Vec<String>,
+fn collect_clojure_method_body<'t>(
+    method: tree_sitter::Node<'t>,
+    shadow: CljShadow,
+    next: &mut Vec<CljStep<'t>>,
 ) {
-    let children = clojure_forms(method);
+    let children = clojure_forms(&method);
     let is_signature = method.kind() == "list_lit"
         && children.first().is_some_and(|h| h.kind() == "sym_lit")
         && children.get(1).is_some_and(|c| {
@@ -1218,15 +1276,15 @@ fn collect_clojure_method_body(
                         .is_some_and(|f| f.kind() == "vec_lit"))
         });
     if !is_signature {
-        collect_clojure_call_heads(method, source, scope, shadow, out);
+        next.push(CljStep::Heads(method, shadow));
         return;
     }
-    for c in &children[1..] {
+    for &c in &children[1..] {
         if c.kind() == "vec_lit" {
-            collect_clojure_with_params(c, &children[2..], source, scope, shadow, out);
+            collect_clojure_with_params(c, &children[2..], &shadow, next);
             return;
         }
-        collect_clojure_call_heads(c, source, scope, shadow, out);
+        next.push(CljStep::Heads(c, shadow.clone()));
     }
 }
 
@@ -1354,16 +1412,15 @@ fn collect_calls_by_symbol(
     call_kinds: &[&str],
     map: &mut std::collections::HashMap<String, Vec<String>>,
 ) {
-    if func_kinds.contains(&node.kind()) {
-        if let Some(name) = extract_func_name(node, source) {
-            let entry = map.entry(name).or_default();
-            collect_calls_recursive(node, source, call_kinds, entry);
+    walk_preorder(node, |node| {
+        if func_kinds.contains(&node.kind()) {
+            if let Some(name) = extract_func_name(&node, source) {
+                let entry = map.entry(name).or_default();
+                collect_calls_recursive(&node, source, call_kinds, entry);
+            }
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_calls_by_symbol(&child, source, func_kinds, call_kinds, map);
-    }
+        true
+    });
 }
 
 // ---------------------------------------------------------------------------
