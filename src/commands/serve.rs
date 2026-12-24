@@ -167,24 +167,6 @@ fn filter_observations_by_strength(val: &mut Value, min_pct: f64) {
     }
 }
 
-/// Remove entries from `file_contributions` objects in a serialized convention
-/// value whose key does not start with `focus_prefix`.
-fn filter_contributions_by_focus(val: &mut Value, focus_prefix: &str) {
-    if let Some(map) = val.as_object_mut() {
-        if let Some(contributions) = map.get_mut("file_contributions") {
-            if let Some(contrib_map) = contributions.as_object_mut() {
-                contrib_map.retain(|k, _| k.starts_with(focus_prefix));
-            }
-        }
-        // Recurse into nested objects
-        for v in map.values_mut() {
-            if v.is_object() {
-                filter_contributions_by_focus(v, focus_prefix);
-            }
-        }
-    }
-}
-
 /// Scan and parse all files in a path, returning a fully built CodebaseIndex.
 pub fn build_index(path: &Path) -> Result<CodebaseIndex, Box<dyn std::error::Error>> {
     build_index_with_workspace(path, None)
@@ -1024,8 +1006,6 @@ struct V1ConventionsParams {
     category: Option<String>,
     /// Minimum pattern strength: "all" | "mixed" | "trend" | "convention".
     strength: Option<String>,
-    /// Path prefix to filter `file_contributions` entries.
-    focus: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1216,7 +1196,6 @@ async fn v1_conventions_handler(
     let profile = &idx.conventions;
     let category = params.category.as_deref().unwrap_or("all");
     let strength_filter = params.strength.as_deref().unwrap_or("all");
-    let focus = params.focus.as_deref();
     let token_budget = params
         .tokens
         .unwrap_or(crate::conventions::render::MAX_MCP_CONVENTIONS_TOKENS);
@@ -1242,9 +1221,6 @@ async fn v1_conventions_handler(
     };
     if min_pct > 0.0 {
         filter_observations_by_strength(&mut result, min_pct);
-    }
-    if let Some(focus_prefix) = focus {
-        filter_contributions_by_focus(&mut result, focus_prefix);
     }
 
     let result = crate::conventions::render::render_budgeted_conventions(result, token_budget);
@@ -5234,7 +5210,6 @@ fn dispatch_capability_op(
             }
         }
         "onboard" => {
-            let focus = args.get("focus").and_then(|v| v.as_str());
             let format = args
                 .get("format")
                 .and_then(|v| v.as_str())
@@ -5242,7 +5217,7 @@ fn dispatch_capability_op(
 
             #[cfg(feature = "visual")]
             {
-                let map = crate::visual::onboard::compute_onboarding_map(index, focus);
+                let map = crate::visual::onboard::compute_onboarding_map(index, None);
                 let content = if format == "markdown" {
                     crate::visual::onboard::render_onboarding_markdown(&map)
                 } else {
@@ -5252,7 +5227,7 @@ fn dispatch_capability_op(
             }
             #[cfg(not(feature = "visual"))]
             {
-                let _ = (focus, format);
+                let _ = format;
                 mcp_tool_error(
                     id,
                     "Error: cxpak_insight (op: \"onboard\") requires the 'visual' feature flag. Rebuild with: cargo build --features visual",

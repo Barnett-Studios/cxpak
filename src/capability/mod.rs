@@ -561,7 +561,7 @@ fn build_catalog() -> Vec<Capability> {
             "onboard",
             "Guided onboarding map: phased reading plan with reading time.",
             Intent::Insight,
-            &["focus", "format"],
+            &["format"],
             false,
             s(true, false, true, false, false),
         ),

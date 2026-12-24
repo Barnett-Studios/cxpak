@@ -671,8 +671,6 @@ fn every_declared_mcp_parameter_has_an_effect() {
     let dir = repo();
     let idx = rich_index(dir.path());
     let earlier = cxpak::auto_context::diff::create_snapshot(&index());
-    // Declared and without effect: onboarding does not read `focus`.
-    let inert = [("onboard", "focus")];
     let mut ignored = Vec::new();
     for cap in cxpak::capability::catalog() {
         for name in cap.inputs {
@@ -690,10 +688,7 @@ fn every_declared_mcp_parameter_has_an_effect() {
                 )
                 .to_string()
             };
-            let why = no_effect(dir.path(), run, base, changed);
-            if inert.contains(&(cap.id, *name)) {
-                assert!(why.is_some(), "{} {name} has an effect now", cap.id);
-            } else if let Some(why) = why {
+            if let Some(why) = no_effect(dir.path(), run, base, changed) {
                 ignored.push(format!("{} {name}: {why}", cap.id));
             }
         }
@@ -702,16 +697,50 @@ fn every_declared_mcp_parameter_has_an_effect() {
 }
 
 #[test]
-fn mcp_conventions_ignores_focus() {
+fn mcp_conventions_and_onboard_ignore_focus() {
     let dir = repo();
     let idx = rich_index(dir.path());
-    let conventions = |mut args: Value| {
-        args["op"] = json!("conventions");
-        mcp(&idx, "cxpak_insight", args).to_string()
+    for op in ["conventions", "onboard"] {
+        let run = |mut args: Value| {
+            args["op"] = json!(op);
+            mcp(&idx, "cxpak_insight", args).to_string()
+        };
+        let plain = run(json!({}));
+        for focus in [json!("src/nowhere"), json!(5)] {
+            assert_eq!(run(json!({"focus": focus})), plain, "{op}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_conventions_ignores_focus() {
+    use tower::ServiceExt;
+    let dir = repo();
+    let app = cxpak::commands::serve::build_router_for_test(
+        std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(rich_index(
+            dir.path(),
+        )))),
+        std::sync::Arc::new(dir.path().to_path_buf()),
+    );
+    let run = |body: Value| {
+        let app = app.clone();
+        async move {
+            let request = axum::http::Request::post("/v1/conventions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, bytes)
+        }
     };
-    let plain = conventions(json!({}));
+    let plain = run(json!({})).await;
+    assert!(plain.0.is_success());
     for focus in [json!("src/nowhere"), json!(5)] {
-        assert_eq!(conventions(json!({"focus": focus})), plain);
+        assert_eq!(run(json!({"focus": focus})).await, plain, "{focus}");
     }
 }
 
