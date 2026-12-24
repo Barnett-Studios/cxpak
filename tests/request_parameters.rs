@@ -435,10 +435,47 @@ fn rich_index(root: &std::path::Path) -> CodebaseIndex {
             exports: vec![],
         });
     }
-    for (from, to) in [(0, 1), (1, 2)] {
+    // src/a imports mostly from outside itself, which makes it a drift hotspot.
+    for (from, to) in [(0, 1), (1, 2), (0, 3), (0, 4), (1, 3), (1, 4)] {
         idx.graph
             .add_edge(FILES[from], FILES[to], cxpak::schema::EdgeType::Import);
     }
+    idx.cross_lang_edges
+        .push(cxpak::intelligence::cross_lang::CrossLangEdge {
+            source_file: FILES[0].into(),
+            source_symbol: "alpha".into(),
+            source_language: "rust".into(),
+            target_file: FILES[3].into(),
+            target_symbol: "delta".into(),
+            target_language: "c".into(),
+            bridge_type: cxpak::core_graph::graph::BridgeType::FfiBinding,
+        });
+    idx.test_map.insert(
+        FILES[0].into(),
+        vec![cxpak::intelligence::test_map::TestFileRef {
+            path: FILES[4].into(),
+            confidence: cxpak::intelligence::test_map::TestConfidence::NameMatch,
+        }],
+    );
+    let mut schema = cxpak::schema::SchemaIndex {
+        tables: Default::default(),
+        views: Default::default(),
+        functions: Default::default(),
+        orm_models: Default::default(),
+        migrations: vec![],
+    };
+    schema.tables.insert(
+        "users".into(),
+        cxpak::schema::TableSchema {
+            name: "users".into(),
+            columns: vec![],
+            primary_key: None,
+            indexes: vec![],
+            file_path: FILES[0].into(),
+            start_line: 1,
+        },
+    );
+    idx.schema = Some(schema);
     idx.conventions = cxpak::conventions::build_convention_profile(&idx, root);
     let observed = idx.conventions.errors.unwrap_usage.as_mut().unwrap();
     observed.percentage = 40.0;
@@ -511,48 +548,179 @@ fn probe(method: &str, name: &str) -> (Value, Value) {
     }
 }
 
+/// Why `changed` shows no effect of its one differing parameter, if it does not.
+/// Each call starts without stored state, and two `base` calls must agree, so a
+/// difference can only come from the parameter.
+fn no_effect(
+    root: &std::path::Path,
+    run: impl Fn(Value) -> String,
+    base: Value,
+    changed: Value,
+) -> Option<String> {
+    let timestamp = regex::Regex::new(r"\d{4}-\d\d-\d\dT[\d:.]+(Z|\+\d\d:\d\d)?").unwrap();
+    let clean = |params: Value| {
+        let _ = std::fs::remove_dir_all(root.join(".cxpak"));
+        timestamp.replace_all(&run(params), "<time>").into_owned()
+    };
+    let first = clean(base.clone());
+    let second = clean(base);
+    if first != second {
+        return Some(format!("unstable: {first:.200} / {second:.200}"));
+    }
+    (clean(changed) == first).then(|| format!("no effect: {first:.200}"))
+}
+
 #[test]
 fn every_declared_lsp_parameter_has_a_handler() {
-    use cxpak::lsp::methods::LSP_PARAMS;
+    use cxpak::lsp::methods::{handle_custom_method, LSP_PARAMS};
+    let dir = repo();
+    let idx = rich_index(dir.path());
     let mut ignored = Vec::new();
     for (method, names) in LSP_PARAMS {
         for name in names.iter() {
-            let dir = repo();
-            let idx = rich_index(dir.path());
             let (base, changed) = probe(method, name);
             let run = |params| {
-                let got =
-                    cxpak::lsp::methods::handle_custom_method(method, params, &idx, dir.path());
-                match got {
-                    // Drift reports carry the time of the call.
-                    Ok(Some(mut v)) => {
-                        v.as_object_mut().map(|o| o.remove("generated_at"));
-                        v.to_string()
-                    }
-                    other => format!("{other:?}"),
-                }
+                format!(
+                    "{:?}",
+                    handle_custom_method(method, params, &idx, dir.path())
+                        .map(|v| v.map(|v| v.to_string()))
+                )
             };
-            let before = run(base.clone());
-            let mut after = run(changed);
-            if *name == "save_baseline" {
-                after = run(base);
-            }
-            if before == after {
-                ignored.push(format!("{method} {name}: {before:.300}"));
+            if let Some(why) = no_effect(dir.path(), run, base, changed) {
+                ignored.push(format!("{method} {name}: {why}"));
             }
         }
     }
     assert!(ignored.is_empty(), "{ignored:#?}");
 }
 
+/// For each input an MCP op declares, two requests that differ only in it.
+fn mcp_probe(op: &str, name: &str) -> (Value, Value) {
+    let with = |base: Value, value: Value| {
+        let mut changed = base.clone();
+        changed[name] = value;
+        (base, changed)
+    };
+    let none = || json!("src/nowhere");
+    let [one, two, three, ..] = FILES;
+    let task = json!({"task": "alpha"});
+    let files = json!({"files": [three]});
+    match (op, name) {
+        (_, "task") => with(json!({}), json!("alpha")),
+        ("context" | "briefing", "tokens") => with(task, json!("1")),
+        ("context" | "context_for_task" | "briefing", "focus") => with(task, none()),
+        ("context", "mode") => with(task, json!("briefing")),
+        ("context" | "briefing", "cost_model") => with(task, json!("claude-opus-4-8")),
+        ("context_for_task", "limit") => with(task, json!(1)),
+        ("pack_context", "files") => with(json!({}), json!([one])),
+        ("pack_context", "tokens") => with(json!({"files": [one]}), json!("1")),
+        ("pack_context", "include_dependencies") => with(json!({"files": [one]}), json!(true)),
+        ("pack_context", "include_tests") => with(json!({"files": [one]}), json!(false)),
+        ("pack_context", "focus") => with(json!({"files": [one]}), none()),
+        ("search", "pattern") => with(json!({}), json!("fn")),
+        ("search", "limit") => with(json!({"pattern": "fn"}), json!(1)),
+        ("search", "focus") => with(json!({"pattern": "fn"}), none()),
+        ("search", "context_lines") => with(json!({"pattern": "unwrap"}), json!(0)),
+        ("trace", "target") => with(json!({}), json!("alpha")),
+        ("trace", "focus") => with(json!({"target": "alpha"}), none()),
+        ("blast_radius" | "predict", "files") => with(json!({}), json!([three])),
+        ("blast_radius" | "predict", "depth") => with(files, json!(1)),
+        ("blast_radius" | "predict", "focus") => with(files, none()),
+        ("call_graph", "target") => with(json!({}), json!("alpha")),
+        ("call_graph", "depth") => with(json!({"target": "alpha"}), json!(2)),
+        ("dead_code" | "risks", "limit") => with(json!({}), json!(1)),
+        ("api_surface", "include") => with(json!({}), json!("routes")),
+        ("api_surface" | "diff", "tokens") => with(json!({}), json!("1")),
+        ("data_flow", "symbol") => with(json!({}), json!("alpha")),
+        ("data_flow", "sink") => with(json!({"symbol": "alpha"}), json!("beta")),
+        ("data_flow", "depth") => with(json!({"symbol": "alpha"}), json!(0)),
+        ("data_flow", "focus") => with(json!({"symbol": "alpha"}), none()),
+        ("cross_lang", "file") => with(json!({}), json!(two)),
+        ("review", "since") => with(json!({}), json!("9999")),
+        ("diff", "git_ref") | ("verify", "ref") => with(json!({}), json!("HEAD")),
+        ("diff", "review") => with(json!({}), json!(true)),
+        ("conventions", "category") => with(json!({}), json!("naming")),
+        ("conventions", "strength") => with(json!({}), json!("convention")),
+        ("drift", "save_baseline") => with(json!({}), json!(true)),
+        ("visual", "type") => with(json!({}), json!("risk")),
+        ("visual", "format") => with(json!({"type": "risk"}), json!("svg")),
+        ("visual", "symbol") => with(json!({"type": "flow", "format": "json"}), json!("alpha")),
+        ("visual", "files") => with(json!({"type": "diff"}), json!(three)),
+        ("onboard", "format") => with(json!({}), json!("markdown")),
+        ("graph", "graph_op") => with(json!({}), json!("nodes")),
+        ("graph", "id") => with(json!({"graph_op": "node"}), json!(one)),
+        ("graph", "from") => with(json!({"graph_op": "path", "to": three}), json!(one)),
+        ("graph", "to") => with(json!({"graph_op": "path", "from": one}), json!(three)),
+        ("graph", "direction") => with(json!({"graph_op": "neighbors", "id": two}), json!("in")),
+        ("graph", "seeds") => with(json!({"graph_op": "subgraph"}), json!([one])),
+        ("graph", "depth") => with(json!({"graph_op": "subgraph", "seeds": [one]}), json!(2)),
+        ("retrieval", "retrieval_op") => with(json!({"query": "alpha"}), json!("references")),
+        ("retrieval", "query") => with(json!({}), json!("alpha")),
+        ("retrieval", "symbol") => with(json!({"retrieval_op": "references"}), json!("alpha")),
+        ("retrieval", "seeds") => with(json!({"retrieval_op": "expand"}), json!([one])),
+        ("retrieval", "depth") => with(json!({"retrieval_op": "expand", "seeds": [one]}), json!(2)),
+        ("retrieval", "limit") => with(json!({"query": "helper"}), json!(1)),
+        (_, "focus" | "workspace") => with(json!({}), none()),
+        _ => panic!("no probe for {op} `{name}`"),
+    }
+}
+
+#[cfg(feature = "visual")]
+#[test]
+fn every_declared_mcp_parameter_has_an_effect() {
+    let dir = repo();
+    let idx = rich_index(dir.path());
+    let earlier = cxpak::auto_context::diff::create_snapshot(&index());
+    // Declared and without effect: onboarding does not read `focus`.
+    let inert = [("onboard", "focus")];
+    let mut ignored = Vec::new();
+    for cap in cxpak::capability::catalog() {
+        for name in cap.inputs {
+            let (base, changed) = mcp_probe(cap.id, name);
+            let run = |mut args: Value| {
+                args["op"] = json!(cap.id);
+                let snapshot = std::sync::Arc::new(std::sync::RwLock::new(Some(earlier.clone())));
+                cxpak::commands::serve::handle_tool_call(
+                    None,
+                    cap.intent.tool_name(),
+                    &args,
+                    &idx,
+                    dir.path(),
+                    &snapshot,
+                )
+                .to_string()
+            };
+            let why = no_effect(dir.path(), run, base, changed);
+            if inert.contains(&(cap.id, *name)) {
+                assert!(why.is_some(), "{} {name} has an effect now", cap.id);
+            } else if let Some(why) = why {
+                ignored.push(format!("{} {name}: {why}", cap.id));
+            }
+        }
+    }
+    assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
+#[test]
+fn mcp_conventions_ignores_focus() {
+    let dir = repo();
+    let idx = rich_index(dir.path());
+    let conventions = |mut args: Value| {
+        args["op"] = json!("conventions");
+        mcp(&idx, "cxpak_insight", args).to_string()
+    };
+    let plain = conventions(json!({}));
+    for focus in [json!("src/nowhere"), json!(5)] {
+        assert_eq!(conventions(json!({"focus": focus})), plain);
+    }
+}
+
 /// Every input the catalog declares for an LSP capability is accepted by its method.
 #[test]
 fn catalog_inputs_are_lsp_parameters() {
-    // Not on LSP: search matches paths, the selectors are spelled `op`, and the
-    // per-file conventions data that `focus` narrows is not serialized.
+    // Not on LSP: search matches paths, and the selectors are spelled `op`.
     let not_on_lsp = [
         ("search", "context_lines"),
-        ("conventions", "focus"),
         ("retrieval", "retrieval_op"),
         ("graph", "graph_op"),
     ];

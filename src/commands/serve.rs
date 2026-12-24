@@ -3819,7 +3819,7 @@ fn build_data_summary(index: &CodebaseIndex, focus: Option<&str>) -> Value {
     })
 }
 
-/// The convention profile narrowed by the `category`, `strength` and `focus`
+/// The convention profile narrowed by the `category` and `strength`
 /// parameters.
 pub(crate) fn filtered_conventions(index: &CodebaseIndex, args: &Value) -> Value {
     let category = args
@@ -3830,7 +3830,6 @@ pub(crate) fn filtered_conventions(index: &CodebaseIndex, args: &Value) -> Value
         .get("strength")
         .and_then(|s| s.as_str())
         .unwrap_or("all");
-    let focus = args.get("focus").and_then(|f| f.as_str());
     let profile = &index.conventions;
 
     let mut result = match category {
@@ -3855,12 +3854,6 @@ pub(crate) fn filtered_conventions(index: &CodebaseIndex, args: &Value) -> Value
     };
     if min_pct > 0.0 {
         filter_observations_by_strength(&mut result, min_pct);
-    }
-
-    // Apply focus filter: prune file_contributions (if present) to entries
-    // whose path matches the prefix.
-    if let Some(focus_prefix) = focus {
-        filter_contributions_by_focus(&mut result, focus_prefix);
     }
 
     result

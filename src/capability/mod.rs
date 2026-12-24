@@ -516,7 +516,7 @@ fn build_catalog() -> Vec<Capability> {
             "conventions",
             "Full convention profile: detected patterns with counts and strength.",
             Intent::Insight,
-            &["category", "strength", "focus"],
+            &["category", "strength"],
             false,
             s(true, true, false, true, false),
         ),

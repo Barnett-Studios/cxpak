@@ -71,7 +71,7 @@ be **removed in a future release**. Migrate to the intent-tool + `op` form.
 | `cxpak_blast_radius` | `cxpak_graph` | `blast_radius` | add `op`; params unchanged (`files`, `depth`, `focus`) |
 | `cxpak_api_surface` | `cxpak_graph` | `api_surface` | add `op`; params unchanged (`focus`, `include`, `tokens`) |
 | `cxpak_verify` | `cxpak_review` | `verify` | add `op`; params unchanged (`ref`, `focus`) |
-| `cxpak_conventions` | `cxpak_insight` | `conventions` | add `op`; params unchanged (`category`, `strength`, `focus`) |
+| `cxpak_conventions` | `cxpak_insight` | `conventions` | add `op`; params unchanged (`category`, `strength`); `focus` is no longer declared and is ignored |
 | `cxpak_health` | `cxpak_insight` | `health` | add `op`; params unchanged (`focus`) |
 | `cxpak_risks` | `cxpak_insight` | `risks` | add `op`; params unchanged (`limit`, `focus`) |
 | `cxpak_briefing` | `cxpak_context` | `briefing` | add `op`; params unchanged (`task`, `tokens`, `focus`, `cost_model`) |
