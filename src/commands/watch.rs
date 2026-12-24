@@ -145,7 +145,7 @@ pub(crate) fn classify_changes(
                 return true;
             }
         }
-        // CREDENTIAL_IGNORES, basename-only, identical to Scanner::scan's own check.
+        // CREDENTIAL_IGNORES, identical to Scanner::scan's own check.
         if let Some(cm) = &credential_matcher {
             if crate::scanner::is_credential_match(cm, abs) {
                 return true;
