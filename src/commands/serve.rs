@@ -616,6 +616,10 @@ fn build_index_pending_with(
     };
     let (mut index, computed_call_sites) =
         CodebaseIndex::from_artifacts_with_call_sites(artifact_files, precomputed);
+    index.scan_scope = Some(crate::core_graph::ScanScope {
+        root: path.to_path_buf(),
+        workspace: workspace.map(str::to_string),
+    });
     timings.assemble = phase.elapsed();
     let call_sites: Vec<(String, String, CallSites)> = computed_call_sites
         .into_iter()
