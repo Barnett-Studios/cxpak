@@ -994,6 +994,27 @@ struct V1FocusParams {
     workspace: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct V1LimitParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct V1DriftParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    save_baseline: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct V1CrossLangParams {
+    focus: Option<String>,
+    workspace: Option<String>,
+    file: Option<String>,
+}
+
 /// Optional request body for `POST /v1/conventions`.
 /// All fields are optional; an empty `{}` body (or a body with unknown keys)
 /// deserialises without error, keeping backward compatibility.
@@ -1019,6 +1040,7 @@ struct V1PredictParams {
 #[derive(serde::Deserialize)]
 struct V1DataFlowParams {
     symbol: Option<String>,
+    sink: Option<String>,
     depth: Option<usize>,
     focus: Option<String>,
     workspace: Option<String>,
@@ -1027,6 +1049,7 @@ struct V1DataFlowParams {
 #[derive(serde::Deserialize)]
 struct V1CallGraphParams {
     target: Option<String>,
+    depth: Option<usize>,
     focus: Option<String>,
     workspace: Option<String>,
 }
@@ -1255,7 +1278,7 @@ async fn v1_briefing_handler(
 
 async fn v1_risks_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1LimitParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
@@ -1275,6 +1298,7 @@ async fn v1_risks_handler(
     if let Some(ref prefix) = focus {
         risks.retain(|r| r.path.starts_with(prefix));
     }
+    risks.truncate(params.limit.unwrap_or(risks.len()));
     Ok(axum::Json(serde_json::json!({"risks": risks})))
 }
 
@@ -1286,9 +1310,10 @@ async fn v1_architecture_handler(
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1297,7 +1322,7 @@ async fn v1_architecture_handler(
         )
     })?;
     let mut map = crate::intelligence::architecture::build_architecture_map(&idx, 2);
-    if let Some(ref prefix) = focus {
+    if let Some(ref prefix) = focus.or(workspace) {
         map.modules.retain(|m| m.prefix.starts_with(prefix));
     }
     Ok(axum::Json(
@@ -1317,9 +1342,10 @@ async fn v1_call_graph_handler(
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1328,12 +1354,17 @@ async fn v1_call_graph_handler(
         )
     })?;
     let cg = &idx.call_graph;
-    let filtered: Vec<_> = cg
-        .edges
-        .iter()
+    // An unknown target selects no edges, with or without `depth`.
+    let candidates: Vec<_> = match (target.as_deref(), params.depth) {
+        (Some(t), Some(depth)) => idx.call_neighbourhood(t, depth).unwrap_or_default(),
+        _ => cg.edges.iter().collect(),
+    };
+    let filtered: Vec<_> = candidates
+        .into_iter()
         .filter(|e| {
             let t_match = target
                 .as_ref()
+                .filter(|_| params.depth.is_none())
                 .map(|t| {
                     e.caller_file.contains(t.as_str())
                         || e.callee_file.contains(t.as_str())
@@ -1347,7 +1378,13 @@ async fn v1_call_graph_handler(
                     e.caller_file.starts_with(f.as_str()) || e.callee_file.starts_with(f.as_str())
                 })
                 .unwrap_or(true);
-            t_match && f_match
+            let w_match = workspace
+                .as_ref()
+                .map(|ws| {
+                    e.caller_file.starts_with(ws.as_str()) && e.callee_file.starts_with(ws.as_str())
+                })
+                .unwrap_or(true);
+            t_match && f_match && w_match
         })
         .collect();
     Ok(axum::Json(
@@ -1357,15 +1394,16 @@ async fn v1_call_graph_handler(
 
 async fn v1_dead_code_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1LimitParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
+    let workspace = match params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        Some(ws) => Some(normalize_path_param(ws)?),
+        None => None,
+    };
     let idx = index.read().map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1373,10 +1411,14 @@ async fn v1_dead_code_handler(
             "lock poisoned",
         )
     })?;
-    let dead = crate::intelligence::dead_code::detect_dead_code(&idx, focus.as_deref());
+    let dead = crate::intelligence::dead_code::detect_dead_code(
+        &idx,
+        focus.as_deref().or(workspace.as_deref()),
+    );
     let total = dead.len();
+    let shown = &dead[..params.limit.unwrap_or(total).min(total)];
     Ok(axum::Json(
-        serde_json::json!({"dead_symbols": dead, "total": total}),
+        serde_json::json!({"dead_symbols": shown, "total": total}),
     ))
 }
 
@@ -1414,9 +1456,10 @@ async fn v1_predict_handler(
             "max depth 10",
         ));
     }
-    if let Some(f) = params.focus.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(f)?;
-    }
+    let focus = match params.focus.as_deref().filter(|s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
     if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
         normalize_path_param(ws)?;
     }
@@ -1430,7 +1473,7 @@ async fn v1_predict_handler(
     let refs: Vec<&str> = normalized.iter().map(|s| s.as_str()).collect();
     let known_files: std::collections::HashSet<&str> =
         idx.files.iter().map(|f| f.relative_path.as_str()).collect();
-    let result = crate::intelligence::predict::predict(
+    let mut result = crate::intelligence::predict::predict(
         &refs,
         &idx.graph,
         &idx.pagerank,
@@ -1439,6 +1482,7 @@ async fn v1_predict_handler(
         depth,
         &known_files,
     );
+    result.apply_focus(focus.as_deref());
     Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
         v1_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1508,7 +1552,7 @@ async fn v1_retrieval_handler(
 async fn v1_drift_handler(
     axum::extract::State(index): axum::extract::State<SharedIndex>,
     axum::extract::Extension(repo): axum::extract::Extension<SharedPath>,
-    axum::Json(params): axum::Json<V1FocusParams>,
+    axum::Json(params): axum::Json<V1DriftParams>,
 ) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
     let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
@@ -1524,7 +1568,11 @@ async fn v1_drift_handler(
             "lock poisoned",
         )
     })?;
-    let mut report = crate::intelligence::drift::build_drift_report(&idx, &repo, false);
+    let mut report = crate::intelligence::drift::build_drift_report(
+        &idx,
+        &repo,
+        params.save_baseline.unwrap_or(false),
+    );
     report.apply_focus(focus.as_deref());
     Ok(axum::Json(serde_json::to_value(report).map_err(|_| {
         v1_error(
@@ -1584,34 +1632,11 @@ async fn v1_data_flow_handler(
             "max depth 10",
         ));
     }
-    if let Some(f) = params.focus.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(f)?;
-    }
-    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
-        normalize_path_param(ws)?;
-    }
-    let idx = index.read().map_err(|_| {
-        v1_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "lock poisoned",
-        )
-    })?;
-    let result = crate::intelligence::data_flow::trace_data_flow(&symbol, None, depth, &idx);
-    Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
-        v1_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "serialization_failed",
-            "could not serialize response",
-        )
-    })?))
-}
-
-async fn v1_cross_lang_handler(
-    axum::extract::State(index): axum::extract::State<SharedIndex>,
-    axum::Json(params): axum::Json<V1FocusParams>,
-) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
-    let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
+    let sink = match params.sink.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(normalize_symbol_param(s)?),
+        None => None,
+    };
+    let focus = match params.focus.as_deref().filter(|s| !s.is_empty()) {
         Some(f) => Some(normalize_path_param(f)?),
         None => None,
     };
@@ -1625,17 +1650,53 @@ async fn v1_cross_lang_handler(
             "lock poisoned",
         )
     })?;
-    let edges: Vec<_> = if let Some(ref prefix) = focus {
-        idx.cross_lang_edges
-            .iter()
-            .filter(|e| {
+    let mut result =
+        crate::intelligence::data_flow::trace_data_flow(&symbol, sink.as_deref(), depth, &idx);
+    result.apply_focus(focus.as_deref());
+    Ok(axum::Json(serde_json::to_value(result).map_err(|_| {
+        v1_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "serialization_failed",
+            "could not serialize response",
+        )
+    })?))
+}
+
+async fn v1_cross_lang_handler(
+    axum::extract::State(index): axum::extract::State<SharedIndex>,
+    axum::Json(params): axum::Json<V1CrossLangParams>,
+) -> Result<axum::Json<serde_json::Value>, (StatusCode, axum::Json<serde_json::Value>)> {
+    let focus = match params.focus.as_deref().filter(|&s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
+    if let Some(ws) = params.workspace.as_deref().filter(|s| !s.is_empty()) {
+        normalize_path_param(ws)?;
+    }
+    let file = match params.file.as_deref().filter(|s| !s.is_empty()) {
+        Some(f) => Some(normalize_path_param(f)?),
+        None => None,
+    };
+    let idx = index.read().map_err(|_| {
+        v1_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "lock poisoned",
+        )
+    })?;
+    let edges: Vec<_> = idx
+        .cross_lang_edges
+        .iter()
+        .filter(|e| {
+            file.as_ref()
+                .is_none_or(|f| e.source_file == *f || e.target_file == *f)
+        })
+        .filter(|e| {
+            focus.as_ref().is_none_or(|prefix| {
                 e.source_file.contains(prefix.as_str()) || e.target_file.contains(prefix.as_str())
             })
-            .cloned()
-            .collect()
-    } else {
-        idx.cross_lang_edges.clone()
-    };
+        })
+        .collect();
     Ok(axum::Json(serde_json::json!({"edges": edges})))
 }
 

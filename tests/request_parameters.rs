@@ -887,3 +887,187 @@ fn limit_edges_over_the_language_server() {
         }
     }
 }
+
+/// Status and body of one POST through the server's router.
+fn over_http(
+    app: &axum::Router,
+    runtime: &tokio::runtime::Runtime,
+    path: &str,
+    body: &Value,
+) -> (axum::http::StatusCode, String) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    runtime.block_on(async {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    })
+}
+
+fn router(index: CodebaseIndex, root: &std::path::Path) -> axum::Router {
+    cxpak::commands::serve::build_router_for_test(
+        std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(index))),
+        std::sync::Arc::new(root.to_path_buf()),
+    )
+}
+
+#[test]
+fn every_declared_http_parameter_has_an_effect() {
+    let dir = repo();
+    let app = router(rich_index(dir.path()), dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut ignored = Vec::new();
+    for cap in cxpak::capability::catalog() {
+        if !cap.projections.http {
+            continue;
+        }
+        // The route of `graph` and of `retrieval` names its selector `op`.
+        let documented: &[&str] = match cap.id {
+            "conventions" => &["tokens"],
+            _ => &[],
+        };
+        for name in cap.inputs.iter().chain(documented) {
+            let path = format!("/v1/{}", cap.id);
+            let (base, changed) = http_probe(cap.id, name);
+            let run = |body: Value| {
+                let (status, text) = over_http(&app, &runtime, &path, &body);
+                format!("{status} {text}")
+            };
+            if let Some(why) = no_effect(dir.path(), run, base, changed) {
+                ignored.push(format!("{path} {name}: {why}"));
+            }
+        }
+    }
+    assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
+/// For each input an HTTP route declares, two bodies that differ only in it.
+fn http_probe(id: &str, name: &str) -> (Value, Value) {
+    let with = |base: Value, key: &str, value: Value| {
+        let mut changed = base.clone();
+        changed[key] = value;
+        (base, changed)
+    };
+    let [one, two, three, ..] = FILES;
+    let folder = || json!("src/b");
+    match (id, name) {
+        ("graph", "graph_op") => with(json!({}), "op", json!("nodes")),
+        ("graph", "id") => with(json!({"op": "node"}), name, json!(one)),
+        ("graph", "from") => with(json!({"op": "path", "to": three}), name, json!(one)),
+        ("graph", "to") => with(json!({"op": "path", "from": one}), name, json!(three)),
+        ("graph", "direction") => with(json!({"op": "neighbors", "id": two}), name, json!("in")),
+        ("graph", "seeds") => with(json!({"op": "subgraph"}), name, json!([one])),
+        ("graph", "depth") => with(json!({"op": "subgraph", "seeds": [one]}), name, json!(0)),
+        ("retrieval", "retrieval_op") => with(json!({"query": "alpha"}), "op", json!("search")),
+        ("retrieval", "query") => with(json!({"op": "search"}), name, json!("alpha")),
+        ("retrieval", "limit") => with(json!({"op": "search", "query": "fn"}), name, json!(1)),
+        ("retrieval", "symbol") => with(json!({"op": "references"}), name, json!("alpha")),
+        ("retrieval", "seeds") => with(json!({"op": "expand"}), name, json!([one])),
+        ("retrieval", "depth") => with(json!({"op": "expand", "seeds": [one]}), name, json!(0)),
+        ("briefing", "task") => with(json!({}), name, json!("alpha")),
+        ("briefing", "tokens") => with(json!({"task": "alpha"}), name, json!(1)),
+        ("briefing", "focus") => with(json!({"task": "alpha"}), name, folder()),
+        ("briefing", "cost_model") => {
+            with(json!({"task": "alpha"}), name, json!("claude-opus-4-8"))
+        }
+        ("call_graph", "target") => with(json!({}), name, json!("alpha")),
+        ("call_graph", "depth") => with(json!({"target": "alpha"}), name, json!(2)),
+        ("call_graph" | "dead_code" | "architecture", "workspace" | "focus") => {
+            with(json!({}), name, folder())
+        }
+        ("dead_code" | "risks", "limit") => with(json!({}), name, json!(1)),
+        ("risks" | "security_surface" | "drift", "focus") => with(json!({}), name, folder()),
+        ("drift", "save_baseline") => with(json!({}), name, json!(true)),
+        ("data_flow", "symbol") => with(json!({}), name, json!("alpha")),
+        ("data_flow", "sink") => with(json!({"symbol": "alpha"}), name, json!("beta")),
+        ("data_flow", "depth") => with(json!({"symbol": "alpha"}), name, json!(0)),
+        ("data_flow", "focus") => with(json!({"symbol": "alpha"}), name, folder()),
+        ("cross_lang", "file") => with(json!({}), name, json!(two)),
+        ("cross_lang", "focus") => with(json!({}), name, json!("src/nowhere")),
+        // `three` changes with files under src/a only, so a src/b focus must drop them.
+        ("predict", "files") => with(json!({}), name, json!([three])),
+        ("predict", "depth") => with(json!({"files": [three]}), name, json!(0)),
+        ("predict", "focus") => with(json!({"files": [three]}), name, folder()),
+        ("conventions", "category") => with(json!({}), name, json!("naming")),
+        ("conventions", "strength") => with(json!({}), name, json!("convention")),
+        ("conventions", "tokens") => with(json!({}), name, json!(1)),
+        other => panic!("no HTTP request exercises {other:?}"),
+    }
+}
+
+#[test]
+fn http_parameters_select_what_the_other_surfaces_select() {
+    let dir = repo();
+    let app = router(rich_index(dir.path()), dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let get = |path: &str, body: Value| -> Value {
+        let (status, text) = over_http(&app, &runtime, path, &body);
+        assert_eq!(status, 200, "{path} {body}: {text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let [one, two, _, four, five] = FILES;
+
+    let all = get("/v1/dead_code", json!({}));
+    let limited = get("/v1/dead_code", json!({"limit": 1}));
+    assert_eq!(limited["dead_symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["total"], all["total"]);
+    assert_eq!(
+        get("/v1/dead_code", json!({"workspace": "src/b"})),
+        get("/v1/dead_code", json!({"focus": "src/b"}))
+    );
+    assert_eq!(
+        get(
+            "/v1/dead_code",
+            json!({"focus": "src/a", "workspace": "src/b"})
+        ),
+        get("/v1/dead_code", json!({"focus": "src/a"}))
+    );
+    assert_eq!(
+        get("/v1/architecture", json!({"workspace": "src/b"})),
+        get("/v1/architecture", json!({"focus": "src/b"}))
+    );
+    assert_eq!(
+        get("/v1/risks", json!({"limit": 2}))["risks"],
+        json!(get("/v1/risks", json!({}))["risks"].as_array().unwrap()[..2])
+    );
+
+    let edges = |body| {
+        get("/v1/call_graph", body)["edges"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(edges(json!({"target": "alpha", "depth": 2})), 2);
+    assert_eq!(edges(json!({"depth": 2})), 3);
+    assert_eq!(edges(json!({"target": "nothing", "depth": 2})), 0);
+    assert_eq!(edges(json!({"workspace": "src/b"})), 1);
+
+    let between = get("/v1/cross_lang", json!({"file": four}));
+    assert_eq!(between["edges"][0]["source_file"], one);
+    for file in [two, five] {
+        assert_eq!(
+            get("/v1/cross_lang", json!({"file": file}))["edges"],
+            json!([])
+        );
+    }
+
+    for (path, body) in [
+        ("/v1/dead_code", json!({"limit": "one"})),
+        ("/v1/risks", json!({"limit": -1})),
+        ("/v1/call_graph", json!({"depth": "two"})),
+        ("/v1/drift", json!({"save_baseline": "yes"})),
+        ("/v1/data_flow", json!({"symbol": "alpha", "sink": 5})),
+        ("/v1/cross_lang", json!({"file": 5})),
+    ] {
+        let (status, text) = over_http(&app, &runtime, path, &body);
+        assert_eq!(status, 422, "{path} {body}: {text}");
+    }
+    let (status, text) = over_http(&app, &runtime, "/v1/cross_lang", &json!({"file": "../x"}));
+    assert_eq!(status, 400, "{text}");
+}
