@@ -24,16 +24,16 @@ use cxpak::commands;
 //   the `background_threads` cargo feature makes tikv-jemallocator compile in its
 //   own `background_thread:true` conf, which macOS rejects with a stderr warning
 //   on every start (bad for a stdio MCP server).
-#[cfg(not(target_env = "msvc"))]
+#[cfg(not(target_os = "windows"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[cfg(all(not(target_env = "msvc"), target_os = "linux"))]
+#[cfg(all(not(target_os = "windows"), target_os = "linux"))]
 #[allow(non_upper_case_globals)]
 #[export_name = "malloc_conf"]
 pub static malloc_conf: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
 
-#[cfg(all(not(target_env = "msvc"), not(target_os = "linux")))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 #[allow(non_upper_case_globals)]
 #[export_name = "malloc_conf"]
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:0\0";

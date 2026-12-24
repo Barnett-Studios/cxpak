@@ -111,12 +111,13 @@ mysql_async = { version = "0.37", optional = true, default-features = false, fea
 # of GB and never returns. jemalloc with aggressive decay (`dirty_decay_ms` /
 # `muzzy_decay_ms`, see `malloc_conf` in `src/main.rs`) purges those pages back
 # to the OS, capping steady-state RSS near the live set. jemalloc does not build
-# on MSVC, so the dep and the `#[global_allocator]` are both `cfg`-gated off it.
+# on Windows (MSVC or GNU/MinGW), so the dep and the `#[global_allocator]` are
+# both `cfg`-gated off it.
 [target.'cfg(unix)'.dependencies]
 # setsid/geteuid for the shared index server (src/daemon/index_server.rs) and the client reaper.
 libc = "0.2"
 
-[target.'cfg(all(not(target_env = "msvc"), target_os = "linux"))'.dependencies]
+[target.'cfg(all(not(target_os = "windows"), target_os = "linux"))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms", "background_threads"] }
 
 # No `background_threads` off Linux. That cargo feature makes tikv-jemallocator
@@ -125,7 +126,7 @@ tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_support
 #   <jemalloc>: option background_thread currently supports pthread only
 # printed to stderr on every start — and `cxpak serve --mcp` is a stdio server,
 # so that lands in the client's logs every launch.
-[target.'cfg(all(not(target_env = "msvc"), not(target_os = "linux")))'.dependencies]
+[target.'cfg(all(not(target_os = "windows"), not(target_os = "linux")))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
