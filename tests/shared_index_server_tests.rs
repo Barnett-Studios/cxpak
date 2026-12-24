@@ -151,6 +151,18 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Returns once nothing accepts connections at `sock` any more.
+fn wait_until_refused(sock: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::os::unix::net::UnixStream::connect(sock) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            other => assert!(Instant::now() < deadline, "still listening: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A real `serve --mcp` stdio session.
 struct Session {
     child: Child,
@@ -268,6 +280,43 @@ fn shared_response_is_byte_identical_to_in_process() {
 }
 
 #[test]
+fn the_skipped_credential_list_arrives_in_full_through_the_shared_server() {
+    const FILES: usize = 1500;
+    let sb = Sandbox::new();
+    let repo = sb.repo();
+    let git = git2::Repository::open(&repo).unwrap();
+    let mut index = git.index().unwrap();
+    for n in 0..FILES {
+        let rel = format!("keys/{n:0>90}/deploy_key");
+        std::fs::create_dir_all(repo.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(&rel), "x").unwrap();
+        index.add_path(Path::new(&rel)).unwrap();
+    }
+    index.write().unwrap();
+
+    let skipped = |switch: &str| {
+        let mut session = Session::start(sb.command(switch), &sb);
+        session.ready_response();
+        let response = session
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 99999, "method": "tools/call",
+                "params": {"name": "cxpak_insight",
+                           "arguments": {"op": "security_surface"}}}),
+            )
+            .expect("tools/call must answer in time");
+        let body: Value = serde_json::from_str(&Session::text_of(&response)).unwrap();
+        body["skipped_credential_files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{response}"))
+            .clone()
+    };
+    let shared = skipped("on");
+    assert_eq!(sb.servers_started(), 1, "log:\n{}", sb.log_text());
+    assert_eq!(shared.len(), FILES);
+    assert_eq!(shared, skipped("off"));
+}
+
+#[test]
 fn opt_out_creates_no_socket_lock_or_child() {
     let sb = Sandbox::new();
     let mut s = Session::start(sb.command("off"), &sb);
@@ -315,6 +364,39 @@ fn concurrent_sessions_share_one_server() {
 }
 
 #[test]
+fn sessions_starting_at_once_on_a_fresh_run_dir_share_one_server() {
+    for round in 0..3 {
+        let sb = Sandbox::new();
+        let mut sessions: Vec<_> = (0..12)
+            .map(|_| Session::start(sb.command("on"), &sb))
+            .collect();
+        for s in &mut sessions {
+            s.ready_response();
+        }
+        for s in &sessions {
+            let stderr = s.stderr();
+            assert!(!stderr.contains("in-process"), "round {round}: {stderr}");
+        }
+        assert_eq!(sb.servers_started(), 1, "log:\n{}", sb.log_text());
+    }
+}
+
+#[test]
+fn a_huge_spawn_wait_is_cut_and_the_session_still_shares_the_server() {
+    let sb = Sandbox::new();
+    let mut cmd = sb.command("on");
+    cmd.env("CXPAK_INDEX_SERVER_SPAWN_WAIT_SECS", "18446744073709551615");
+    let mut session = Session::start(cmd, &sb);
+    session.ready_response();
+    let stderr = session.stderr();
+    assert!(
+        stderr.contains("CXPAK_INDEX_SERVER_SPAWN_WAIT_SECS is at most 604800"),
+        "{stderr}"
+    );
+    assert_eq!(sb.servers_started(), 1, "stderr:\n{stderr}");
+}
+
+#[test]
 fn stale_socket_is_replaced() {
     let sb = Sandbox::new();
     let cfg = sb.client_config("60");
@@ -339,7 +421,7 @@ fn server_outlives_the_session_that_spawned_it() {
 }
 
 #[test]
-fn killing_the_server_mid_session_falls_back_without_hanging() {
+fn killing_the_server_mid_session_is_an_error_and_the_next_call_uses_a_new_one() {
     let sb = Sandbox::new();
     let mut s = Session::start(sb.command("on"), &sb);
     let before = Session::text_of(&s.ready_response());
@@ -347,17 +429,33 @@ fn killing_the_server_mid_session_falls_back_without_hanging() {
         .server_pids()
         .first()
         .unwrap_or_else(|| panic!("stderr:\n{}\nlog:\n{}", s.stderr(), sb.log_text()));
+    let cfg = sb.client_config("60");
+    let root = sb.repo().canonicalize().unwrap();
+    let sock = paths_for(&cfg.run_dir, &root, &cfg.build_id).unwrap().sock;
     // SAFETY: SIGKILL to the server pid read from this sandbox's pid file.
     unsafe { libc::kill(pid, libc::SIGKILL) };
+    // The signal is delivered later than the call returns, and until then the server can answer.
+    wait_until_refused(&sock);
     let start = Instant::now();
     let first_after = s.call_node();
     assert!(start.elapsed() < Duration::from_secs(60), "client hung");
-    assert_eq!(
-        first_after["result"]["structuredContent"]["status"],
-        "indexing"
-    );
+    assert_error(&first_after, "closed the connection");
+    let next = s.call_node();
+    assert!(next["result"]["isError"].is_null(), "{next}");
     assert_eq!(Session::text_of(&s.ready_response()), before);
-    assert!(s.stderr().contains("indexing in-process"), "{}", s.stderr());
+    assert_eq!(sb.servers_started(), 2, "log:\n{}", sb.log_text());
+    assert_no_local_index(&s);
+}
+
+fn assert_error(response: &Value, part: &str) {
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = Session::text_of(response);
+    assert!(text.contains(part), "{text}");
+}
+
+/// The session never started an index of its own.
+fn assert_no_local_index(s: &Session) {
+    assert!(!s.stderr().contains("in-process"), "{}", s.stderr());
 }
 
 /// A listener at the path the client will probe, standing in for a misbehaving server.
@@ -392,9 +490,8 @@ fn rejecting_server_means_fallback_with_correct_output() {
 }
 
 #[test]
-fn hung_server_times_out_and_falls_back() {
+fn hung_server_reaches_the_request_limit_without_a_local_index() {
     let sb = Sandbox::new();
-    let expected = baseline(&sb);
     fake_server(&sb, |stream| {
         let _ = read_frame(stream);
         let _ = write_frame(stream, br#"{"ok":true}"#);
@@ -407,8 +504,8 @@ fn hung_server_times_out_and_falls_back() {
     let start = Instant::now();
     let first = s.call_node();
     assert!(start.elapsed() < Duration::from_secs(60), "client hung");
-    assert_eq!(first["result"]["structuredContent"]["status"], "indexing");
-    assert_eq!(Session::text_of(&s.ready_response()), expected);
+    assert_error(&first, "CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS");
+    assert_no_local_index(&s);
 }
 
 #[test]
@@ -594,4 +691,40 @@ fn over_cap_connection_is_dropped_on_the_accept_thread() {
         err.is_disconnect(),
         "expected an immediate close, got {err}"
     );
+}
+
+#[test]
+fn ping_is_answered_during_a_call_and_end_of_input_waits_for_it() {
+    let sb = Sandbox::new();
+    fake_server(&sb, |stream| {
+        let _ = read_frame(stream);
+        let _ = write_frame(stream, br#"{"ok":true}"#);
+        let _ = read_frame(stream);
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    let mut cmd = sb.command("on");
+    cmd.env("CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS", "3");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"cxpak_graph","arguments":{{"op":"call_graph"}}}}}}"#
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+    drop(stdin);
+    let replies: Vec<Value> = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["id"], 2, "{replies:?}");
+    assert_eq!(replies[1]["id"], 1);
+    assert_eq!(replies[1]["result"]["isError"], true);
 }

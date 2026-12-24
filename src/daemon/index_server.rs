@@ -1,14 +1,14 @@
 //! Shared per-repo index server: discovery, spawn, and the server loop (ADR-0214).
 //!
 //! The server is `cxpak serve --mcp <repo>` re-exec'd under internal env vars (no new CLI
-//! surface). One server exists per (canonical repo root, version, build id); a client that cannot
-//! reach it falls back to its own in-process index.
+//! surface). One server exists per (canonical repo root, version, build id); a session that cannot
+//! reach it at the start falls back to its own in-process index.
 
 #[cfg(unix)]
 use super::ipc::{
     build_id, serve_requests, server_handshake, Handshake, SharedIndexTransport, UnixTransport,
 };
-use super::ipc::{short_hash, IpcError, SharedIndexConnection, Timeouts};
+use super::ipc::{short_hash, IpcError, SharedIndexConnection, Timeouts, MAX_FRAME_BYTES};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -123,15 +123,11 @@ pub fn validate_run_dir(dir: &Path) -> Result<(), IpcError> {
 pub fn private_run_dir(base: &Path) -> Result<PathBuf, IpcError> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = base.join(format!("cxpak-{}", effective_uid()));
-    match std::fs::symlink_metadata(&dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(base).map_err(IpcError::Io)?;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(IpcError::Io)?;
-        }
+    std::fs::create_dir_all(base).map_err(IpcError::Io)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        // Whatever is there, made by this caller or not, has to pass the validation.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(IpcError::Io(e)),
     }
     validate_run_dir(&dir)?;
@@ -212,6 +208,38 @@ fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// Longest accepted wait or limit: seven days.
+const MAX_WAIT_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The number of seconds that the variable `name` sets, and a warning when `value` is not a
+/// usable one.
+fn seconds_setting(
+    name: &str,
+    value: Option<std::ffi::OsString>,
+    default: Duration,
+) -> (Duration, Option<String>) {
+    let Some(value) = value else {
+        return (default, None);
+    };
+    match value.to_str().and_then(|v| v.parse::<u64>().ok()) {
+        Some(secs @ 1..=MAX_WAIT_SECS) => (Duration::from_secs(secs), None),
+        Some(secs) if secs > 0 => (
+            Duration::from_secs(MAX_WAIT_SECS),
+            Some(format!(
+                "cxpak: {name} is at most {MAX_WAIT_SECS} seconds; using that instead of {secs}"
+            )),
+        ),
+        _ => (
+            default,
+            Some(format!(
+                "cxpak: {name} must be a whole number of seconds above 0, not {value:?}; \
+                 using {}",
+                default.as_secs()
+            )),
+        ),
+    }
+}
+
 /// Everything a client needs to find or start a server.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -233,27 +261,25 @@ impl ClientConfig {
         let base = run_base(&|k| std::env::var_os(k))
             .ok_or_else(|| IpcError::Unavailable("no run directory base".into()))?;
         let mut timeouts = Timeouts::default();
-        if let Some(secs) = std::env::var(ENV_REQUEST_TIMEOUT_SECS)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-        {
-            timeouts.request = Duration::from_secs(secs);
-        }
-        let secs = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|s| *s > 0)
-                .unwrap_or(default)
+        let secs = |name: &str, default: Duration| {
+            let (value, warning) = seconds_setting(name, std::env::var_os(name), default);
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
+            value
         };
-        let spawn_wait = Duration::from_secs(secs(ENV_SPAWN_WAIT_SECS, 10));
+        timeouts.request = secs(ENV_REQUEST_TIMEOUT_SECS, timeouts.request);
+        let spawn_wait = secs(ENV_SPAWN_WAIT_SECS, Duration::from_secs(10));
+        let lock_wait = secs(
+            ENV_LOCK_WAIT_SECS,
+            Duration::from_secs(DEFAULT_LOCK_WAIT_SECS),
+        );
         Ok(Self {
             exe: std::env::current_exe().map_err(IpcError::Io)?,
             build_id: build_id()?,
             run_dir: private_run_dir(&base)?,
             timeouts,
-            lock_wait: Duration::from_secs(secs(ENV_LOCK_WAIT_SECS, DEFAULT_LOCK_WAIT_SECS)),
+            lock_wait,
             spawn_wait,
             child_env: Vec::new(),
         })
@@ -349,44 +375,34 @@ pub fn ensure_server(
     }
 }
 
-/// Connection to the shared server for a new MCP session, or `None` to stay in-process (opt-out,
-/// unsupported platform, or any failure). One retry covers a server that exited between probe and
-/// accept.
-pub fn connect_for_session(repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
+/// Connection to the shared server for an MCP session. One retry covers a server that exited
+/// between probe and accept.
+pub fn connect_for_session(repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
     if !enabled_with(|k| std::env::var(k).ok()) {
-        return None;
+        return Err(IpcError::Unavailable(format!("{ENV_SWITCH} is off")));
     }
     connect_for_session_enabled(repo)
 }
 
 #[cfg(unix)]
-fn connect_for_session_enabled(repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
-    let cfg = match ClientConfig::from_env() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("cxpak: shared index server unavailable ({e}); indexing in-process");
-            return None;
+fn connect_for_session_enabled(repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
+    let cfg = ClientConfig::from_env()?;
+    let connected = ensure_server(repo, &cfg).or_else(|e| {
+        if e.is_disconnect() {
+            ensure_server(repo, &cfg)
+        } else {
+            Err(e)
         }
-    };
-    for attempt in 0..2 {
-        match ensure_server(repo, &cfg) {
-            Ok(conn) => {
-                eprintln!("cxpak: attached to the shared index server");
-                return Some(conn);
-            }
-            Err(e) if attempt == 0 && e.is_disconnect() => {}
-            Err(e) => {
-                eprintln!("cxpak: shared index server unavailable ({e}); indexing in-process");
-                return None;
-            }
-        }
-    }
-    None
+    })?;
+    eprintln!("cxpak: attached to the shared index server");
+    Ok(connected)
 }
 
 #[cfg(not(unix))]
-fn connect_for_session_enabled(_repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
-    None
+fn connect_for_session_enabled(_repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
+    Err(IpcError::Unavailable(
+        "no shared index transport on this platform".into(),
+    ))
 }
 
 /// The server role requested through the internal env vars, if any.
@@ -413,6 +429,8 @@ pub fn server_role_from_env() -> Option<ServerRole> {
 pub struct ServerConfig {
     pub idle: Duration,
     pub max_clients: usize,
+    /// Largest reply the server sends; a larger one is answered with an error.
+    pub max_reply: u64,
     pub failed_grace: Duration,
     pub poll: Duration,
 }
@@ -422,6 +440,7 @@ impl ServerConfig {
         Self {
             idle,
             max_clients: 64,
+            max_reply: MAX_FRAME_BYTES,
             failed_grace: Duration::from_secs(2),
             poll: Duration::from_millis(20),
         }
@@ -530,6 +549,7 @@ pub fn run_index_server(
         let readiness = Arc::clone(&readiness);
         let root = root.clone();
         let mut stream = stream;
+        let max_reply = cfg.max_reply;
         let spawned = std::thread::Builder::new()
             .name("cxpak-index-conn".into())
             .spawn(move || {
@@ -550,7 +570,7 @@ pub fn run_index_server(
                     return;
                 }
                 let snapshot: SharedSnapshot = Arc::new(RwLock::new(None));
-                let result = serve_requests(&mut stream, &mut |request| {
+                let result = serve_requests(&mut stream, max_reply, &mut |request| {
                     dispatch_tools_call(request, &readiness, &root, &snapshot)
                 });
                 if let Err(e) = result {
@@ -646,6 +666,62 @@ mod tests {
 
     fn get_none(_: &str) -> Option<std::ffi::OsString> {
         None
+    }
+
+    #[test]
+    fn a_seconds_setting_is_bounded_and_warns_on_a_bad_value() {
+        let name = ENV_SPAWN_WAIT_SECS;
+        let thirty_minutes = Duration::from_secs(1800);
+        assert_eq!(
+            seconds_setting(name, None, thirty_minutes),
+            (thirty_minutes, None)
+        );
+        assert_eq!(
+            seconds_setting(name, Some("90".into()), thirty_minutes),
+            (Duration::from_secs(90), None)
+        );
+        let week = Duration::from_secs(604_800);
+        assert_eq!(
+            seconds_setting(name, Some("604800".into()), thirty_minutes),
+            (week, None)
+        );
+        for huge in ["604801", "18446744073709551615"] {
+            let (limit, warning) = seconds_setting(name, Some(huge.into()), thirty_minutes);
+            assert_eq!(limit, week, "{huge}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {huge}"));
+            assert!(warning.contains(name), "{warning}");
+            assert!(warning.contains("604800"), "{warning}");
+        }
+        for bad in ["0", "-1", "", "30m", "1.5", "18446744073709551616"] {
+            let (limit, warning) = seconds_setting(name, Some(bad.into()), thirty_minutes);
+            assert_eq!(limit, thirty_minutes, "{bad:?}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {bad:?}"));
+            assert!(warning.contains(name), "{warning}");
+            assert!(warning.contains("1800"), "{warning}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callers_creating_the_run_dir_at_once_all_get_it() {
+        for _ in 0..50 {
+            let base = tempfile::tempdir().unwrap();
+            let start = std::sync::Barrier::new(16);
+            std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            private_run_dir(base.path())
+                        })
+                    })
+                    .collect();
+                for caller in callers {
+                    let dir = caller.join().unwrap().unwrap();
+                    lock_exclusive(&dir.join("spawn.lock"), Duration::from_secs(5)).unwrap();
+                }
+            });
+        }
     }
 
     #[test]

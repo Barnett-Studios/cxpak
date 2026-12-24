@@ -166,17 +166,20 @@ falls back at once. The server must outlive any one session. A validation pass a
    changes, so a client whose config differs falls back. The in-process fallback canonicalizes the
    repo root exactly as the server does.
 8. **Failed server.** The server exits (under the lock, with the identity-guarded unlink) 2 s after
-   its readiness becomes `Failed`. Attached clients see EOF on their next request, fall back, and
-   their own local build reports the same terminal `Failed` text, so the "restart the MCP server"
-   advice stays true; a new session spawns a fresh server (a retry of the build).
+   its readiness becomes `Failed`. Attached clients get an error on their next request, and the call
+   after that spawns a fresh server (a retry of the build).
 9. **Idle-shutdown race.** A handshake that ends in EOF/reset (server exited between probe and
    accept) triggers exactly one `ensure_server` retry before falling back. A version/build/env
    rejection never retries.
-10. **Fallback.** Connect timeout 2 s (connect runs on a helper thread so a full backlog cannot
-    block), handshake 2 s, per-request 120 s (`CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS`). Any
-    connect/handshake/IO/timeout/protocol error -> the client starts today's
-    `spawn_mcp_index_build` + `spawn_mcp_watcher` locally and stays in-process for the session; the
-    failing request is answered with the retryable `Indexing` status while that build runs.
+10. **Fallback and errors.** Connect timeout 2 s (connect runs on a helper thread so a full
+    backlog cannot block), handshake 2 s. A server that cannot be started or reached when the
+    session starts -> the client starts `spawn_mcp_index_build` + `spawn_mcp_watcher` locally and
+    stays in-process for the session; the triggering request is answered with the retryable
+    `Indexing` status. An attached session never indexes in-process, because that would hold a
+    second index beside the server's. While a reply is pending the client repeats the handshake on a
+    second connection every 5 s (10 s to answer; a connection dropped at the client limit counts as
+    an answer). No answer, a closed connection, a reply above `MAX_FRAME_BYTES`, or 1800 s without a
+    reply (`CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS`) is a tool error; the next call reconnects.
     `CXPAK_INDEX_SERVER=off|0|false` -> exactly the 3.5.1 path, no socket, lock or child.
 11. **Scope.** `SharedIndexTransport` trait in `src/daemon/ipc.rs`, Unix arm `#[cfg(unix)]`;
     non-Unix reports `Unavailable` (always in-process). HTTP `serve` unchanged. `libc` becomes a
