@@ -216,6 +216,27 @@ impl CodebaseIndex {
             .collect()
     }
 
+    /// [`CallGraph::neighbourhood`] for `target`; an error when `target` matches
+    /// no edge, file path or symbol.
+    ///
+    /// [`CallGraph::neighbourhood`]: crate::core_graph::intel::CallGraph::neighbourhood
+    pub fn call_neighbourhood(
+        &self,
+        target: &str,
+        depth: usize,
+    ) -> Result<Vec<&crate::core_graph::intel::CallEdge>, String> {
+        let edges = self.call_graph.neighbourhood(target, depth);
+        if edges.is_empty()
+            && !self.files.iter().any(|f| f.relative_path.contains(target))
+            && self.find_symbol(target).is_empty()
+        {
+            return Err(format!(
+                "unknown target `{target}`: no file path or symbol matches"
+            ));
+        }
+        Ok(edges)
+    }
+
     /// Find all files whose content contains `target` as a substring (case-insensitive).
     ///
     /// Returns the relative paths of matching files.

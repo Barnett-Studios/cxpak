@@ -220,6 +220,33 @@ cxpak watch .                          # file watcher with hot index
 cxpak lsp .                            # stdio, works with any LSP client
 ```
 
+Request parameters of the `cxpak/*` methods (all optional unless the method needs one). A listed parameter with a value of the wrong type is an error; a parameter a method does not list is ignored. `focus` is a path prefix (`src/a` also matches `src/ab`); a trailing slash (`src/a/`) limits it to a folder.
+
+| Method | Parameters |
+|---|---|
+| `cxpak/health` | none |
+| `cxpak/conventions` | `category`, `strength`, `tokens` |
+| `cxpak/blastRadius` | `files` or `file` (required), `depth` (default 3), `focus` |
+| `cxpak/overview` | `focus` |
+| `cxpak/trace` | `target` (required), `focus` |
+| `cxpak/search` | `pattern` (required, matched against paths), `limit` (default 20), `focus` |
+| `cxpak/diff` | `git_ref` (or `ref`), `focus`, `tokens` (budget for diff text), `review`, `max_files`, `max_bytes_per_file` |
+| `cxpak/apiSurface` | `focus`, `include` (`all`, `symbols`, `routes`), `tokens` |
+| `cxpak/deadCode` | `focus`, `workspace`, `limit` |
+| `cxpak/callGraph` | `target` (file or symbol substring; unknown is an error), `depth` (hops, default 1, needs `target`), `focus`, `workspace` (both ends inside it) |
+| `cxpak/graph` | `op` (required), `id`, `from`, `to`, `direction`, `seeds`, `depth` |
+| `cxpak/retrieval` | `op` (required), `query`, `symbol`, `seeds`, `depth`, `limit` |
+| `cxpak/predict` | `files` (required), `depth` (default 3), `focus` |
+| `cxpak/drift` | `save_baseline`, `focus` |
+| `cxpak/securitySurface` | `focus` |
+| `cxpak/dataFlow` | `symbol` (required), `sink`, `depth`, `focus` |
+
+`params` may be left out, `null` or `{}`. `limit` is a whole number from 0 to 2^64-1: 0 returns no entries and a number above the total returns all of them; a negative or fractional number, or a larger one such as `1e30`, is an error.
+
+`cxpak/callGraph` and `cxpak/deadCode` return at most 128 KiB of entries. A cut response adds `truncated`, `omitted` and `hint`.
+
+On MCP, a declared parameter of the wrong type is an error, except `tokens`: an unparseable value selects the default budget. MCP `call_graph` with an unknown `target` is an error.
+
 CodeLens, hover, diagnostics, workspace symbols, plus 16 custom `cxpak/*` methods. Supports `didOpen`/`didChange`/`didClose` for in-editor reactivity.
 
 ## Core capabilities

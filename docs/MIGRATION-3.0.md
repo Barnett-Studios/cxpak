@@ -61,8 +61,8 @@ be **removed in a future release**. Migrate to the intent-tool + `op` form.
 |---|---|---|---|
 | `cxpak_auto_context` | `cxpak_context` | `context` | add `op`; params unchanged (`task`, `tokens`, `focus`, `mode`, `cost_model`, …) |
 | `cxpak_context_diff` | `cxpak_review` | `review` | add `op`; params unchanged (`since`, `focus`) |
-| `cxpak_overview` | `cxpak_context` | `overview` | add `op`; params unchanged (`tokens`, `focus`) |
-| `cxpak_trace` | `cxpak_graph` | `trace` | add `op`; params unchanged (`target`, `tokens`, `focus`) |
+| `cxpak_overview` | `cxpak_context` | `overview` | add `op`; `focus` (`tokens` was never applied and is no longer declared) |
+| `cxpak_trace` | `cxpak_graph` | `trace` | add `op`; `target`, `focus` (`tokens` was never applied and is no longer declared) |
 | `cxpak_diff` | `cxpak_review` | `diff` | add `op`; params unchanged (`git_ref`, `tokens`, `focus`, `review`) |
 | `cxpak_stats` | `cxpak_context` | `stats` | add `op`; params unchanged (`focus`) |
 | `cxpak_context_for_task` | `cxpak_context` | `context_for_task` | add `op`; params unchanged (`task`, `limit`, `focus`) |
@@ -71,7 +71,7 @@ be **removed in a future release**. Migrate to the intent-tool + `op` form.
 | `cxpak_blast_radius` | `cxpak_graph` | `blast_radius` | add `op`; params unchanged (`files`, `depth`, `focus`) |
 | `cxpak_api_surface` | `cxpak_graph` | `api_surface` | add `op`; params unchanged (`focus`, `include`, `tokens`) |
 | `cxpak_verify` | `cxpak_review` | `verify` | add `op`; params unchanged (`ref`, `focus`) |
-| `cxpak_conventions` | `cxpak_insight` | `conventions` | add `op`; params unchanged (`category`, `strength`, `focus`) |
+| `cxpak_conventions` | `cxpak_insight` | `conventions` | add `op`; params unchanged (`category`, `strength`); `focus` is no longer declared and is ignored |
 | `cxpak_health` | `cxpak_insight` | `health` | add `op`; params unchanged (`focus`) |
 | `cxpak_risks` | `cxpak_insight` | `risks` | add `op`; params unchanged (`limit`, `focus`) |
 | `cxpak_briefing` | `cxpak_context` | `briefing` | add `op`; params unchanged (`task`, `tokens`, `focus`, `cost_model`) |
@@ -84,7 +84,7 @@ be **removed in a future release**. Migrate to the intent-tool + `op` form.
 | `cxpak_data_flow` | `cxpak_graph` | `data_flow` | add `op`; params unchanged (`symbol`, `sink`, `depth`, `focus`) |
 | `cxpak_cross_lang` | `cxpak_graph` | `cross_lang` | add `op`; params unchanged (`file`, `focus`) |
 | `cxpak_visual` | `cxpak_insight` | `visual` | add `op`; params `type`, `format`, `focus`, `symbol`, `files` unchanged, **plus `tokens`** (cxpak#62) — a payload over the budget is written under `.cxpak/visual/` and the call returns `{path, bytes, tokens, token_budget, format}` instead of the artifact. Default 5 000 tokens, the same ceiling `conventions` uses |
-| `cxpak_onboard` | `cxpak_insight` | `onboard` | add `op`; params unchanged (`focus`, `format`) |
+| `cxpak_onboard` | `cxpak_insight` | `onboard` | add `op`; params unchanged (`format`); `focus` is no longer declared and is ignored |
 
 ### New / re-keyed ops with a sub-selector
 

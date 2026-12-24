@@ -437,12 +437,98 @@ pub fn method_is_read_only(method: &str) -> bool {
     READ_ONLY_METHODS.contains(&method)
 }
 
+/// Largest serialized size, in bytes, of the items in one list response.
+pub const MAX_LIST_BYTES: usize = 128 * 1024;
+
+/// `{key: items, "total": total}`, cut at [`MAX_LIST_BYTES`]. A cut response
+/// also carries `truncated`, `omitted` and `hint`.
+fn capped_response<T: serde::Serialize>(
+    key: &str,
+    items: &[T],
+    total: usize,
+    hint: &str,
+) -> Result<Option<serde_json::Value>, LspMethodError> {
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        let value = serde_json::to_value(item)
+            .map_err(|e| LspMethodError::Internal(format!("serialization failed: {e}")))?;
+        bytes += value.to_string().len() + 1;
+        if bytes > MAX_LIST_BYTES {
+            break;
+        }
+        kept.push(value);
+    }
+    let omitted = items.len() - kept.len();
+    let mut response = serde_json::json!({"total": total});
+    response[key] = kept.into();
+    if omitted > 0 {
+        response["truncated"] = true.into();
+        response["omitted"] = omitted.into();
+        response["hint"] = hint.into();
+    }
+    Ok(Some(response))
+}
+
+/// The request parameters each `cxpak/*` method reads. A parameter not listed
+/// for a method is ignored.
+pub const LSP_PARAMS: &[(&str, &[&str])] = &[
+    ("cxpak/health", &[]),
+    ("cxpak/conventions", &["tokens", "category", "strength"]),
+    ("cxpak/blastRadius", &["files", "file", "depth", "focus"]),
+    ("cxpak/overview", &["focus"]),
+    ("cxpak/trace", &["target", "symbol", "focus"]),
+    (
+        "cxpak/diff",
+        &[
+            "ref",
+            "git_ref",
+            "focus",
+            "tokens",
+            "review",
+            "max_files",
+            "max_bytes_per_file",
+        ],
+    ),
+    ("cxpak/search", &["pattern", "query", "limit", "focus"]),
+    ("cxpak/apiSurface", &["focus", "include", "tokens"]),
+    ("cxpak/deadCode", &["focus", "workspace", "limit"]),
+    (
+        "cxpak/callGraph",
+        &["target", "depth", "focus", "workspace"],
+    ),
+    (
+        "cxpak/graph",
+        &["op", "id", "from", "to", "direction", "seeds", "depth"],
+    ),
+    (
+        "cxpak/retrieval",
+        &["op", "query", "symbol", "seeds", "depth", "limit"],
+    ),
+    ("cxpak/predict", &["files", "depth", "focus"]),
+    ("cxpak/drift", &["save_baseline", "focus"]),
+    ("cxpak/securitySurface", &["focus"]),
+    ("cxpak/dataFlow", &["symbol", "sink", "depth", "focus"]),
+];
+
 pub fn handle_custom_method(
     method: &str,
     params: serde_json::Value,
     index: &crate::index::CodebaseIndex,
     repo_root: &Path,
 ) -> Result<Option<serde_json::Value>, LspMethodError> {
+    let declared = LSP_PARAMS
+        .iter()
+        .find(|(name, _)| *name == method)
+        .map_or(&[][..], |(_, names)| *names);
+    crate::capability::validate_params(&params, declared)
+        .map_err(|e| LspMethodError::Internal(format!("{method}: {e}")))?;
+    let focus = params.get("focus").and_then(|v| v.as_str());
+    let in_focus = |path: &str| focus.is_none_or(|f| path.starts_with(f));
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
     match method {
         "cxpak/health" => {
             let health = crate::intelligence::health::compute_health(index);
@@ -461,26 +547,16 @@ pub fn handle_custom_method(
             })))
         }
         "cxpak/conventions" => {
-            // Accept `tokens` as either a plain u64 (JSON number) or a string
-            // in the same format as the MCP surface: "5000", "50k", "1m".
-            // This ensures LSP and MCP callers can use the same parameter form.
             let token_budget = params
                 .get("tokens")
-                .and_then(|v| {
-                    v.as_u64().map(|n| n as usize).or_else(|| {
-                        v.as_str()
-                            .and_then(|s| crate::cli::parse_token_count(s).ok())
-                    })
-                })
+                .and_then(crate::capability::token_count)
                 .unwrap_or(crate::conventions::render::MAX_MCP_CONVENTIONS_TOKENS);
-            serde_json::to_value(&index.conventions)
-                .map(|v| {
-                    Some(crate::conventions::render::render_budgeted_conventions(
-                        v,
-                        token_budget,
-                    ))
-                })
-                .map_err(|e| LspMethodError::Internal(format!("serialization failed: {e}")))
+            Ok(Some(
+                crate::conventions::render::render_budgeted_conventions(
+                    crate::commands::serve::filtered_conventions(index, &params),
+                    token_budget,
+                ),
+            ))
         }
         "cxpak/blastRadius" => {
             let files: Vec<String> = params
@@ -533,7 +609,6 @@ pub fn handle_custom_method(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(3)
                 .min(8) as usize;
-            let focus = params.get("focus").and_then(|v| v.as_str());
             let refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
             let result = crate::intelligence::blast_radius::compute_blast_radius(
                 &refs,
@@ -548,11 +623,20 @@ pub fn handle_custom_method(
                 LspMethodError::Internal(format!("serialization failed: {e}"))
             })?))
         }
-        "cxpak/overview" => Ok(Some(serde_json::json!({
-            "total_files": index.total_files,
-            "total_tokens": index.total_tokens,
-            "languages": index.language_stats.len(),
-        }))),
+        "cxpak/overview" => {
+            let files: Vec<_> = index
+                .files
+                .iter()
+                .filter(|f| in_focus(&f.relative_path))
+                .collect();
+            let languages: std::collections::HashSet<&str> =
+                files.iter().filter_map(|f| f.language.as_deref()).collect();
+            Ok(Some(serde_json::json!({
+                "total_files": files.len(),
+                "total_tokens": files.iter().map(|f| f.token_count).sum::<usize>(),
+                "languages": languages.len(),
+            })))
+        }
         "cxpak/trace" => {
             // `target` is the name `capability/mod.rs` declares for `trace`
             // and the name MCP's `cxpak_graph {op: "trace"}` requires
@@ -571,6 +655,7 @@ pub fn handle_custom_method(
             let matches = index.find_symbol(sym);
             let locations: Vec<_> = matches
                 .into_iter()
+                .filter(|(file, _)| in_focus(file))
                 .map(|(file, s)| {
                     serde_json::json!({
                         "file": file,
@@ -599,11 +684,22 @@ pub fn handle_custom_method(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(32 * 1024)
                 .min(1_048_576) as usize;
-            let git_ref = validate_git_ref(params.get("ref").and_then(|v| v.as_str()))?;
+            let git_ref = validate_git_ref(
+                params
+                    .get("git_ref")
+                    .or_else(|| params.get("ref"))
+                    .and_then(|v| v.as_str()),
+            )?;
             match crate::commands::diff::extract_changes(repo_root, git_ref) {
-                Ok(changes) => {
+                Ok(mut changes) => {
+                    changes.retain(|c| in_focus(&c.path));
                     let total_changed = changes.len();
                     let truncated_files = total_changed > max_files;
+                    let token_budget = params
+                        .get("tokens")
+                        .and_then(crate::capability::token_count);
+                    let counter = crate::budget::counter::TokenCounter::new();
+                    let mut tokens = 0;
                     let mut entries: Vec<serde_json::Value> = Vec::new();
                     for c in changes.iter().take(max_files) {
                         let full_bytes = c.diff_text.len();
@@ -617,6 +713,12 @@ pub fn handle_custom_method(
                         } else {
                             (c.diff_text.as_str(), false)
                         };
+                        if let Some(budget) = token_budget {
+                            tokens += counter.count(text);
+                            if tokens > budget {
+                                break;
+                            }
+                        }
                         entries.push(serde_json::json!({
                             "path": c.path,
                             "diff_text": text,
@@ -624,13 +726,29 @@ pub fn handle_custom_method(
                             "truncated": truncated_text,
                         }));
                     }
-                    Ok(Some(serde_json::json!({
+                    let files_truncated = truncated_files || entries.len() < total_changed;
+                    let mut response = serde_json::json!({
                         "ref": git_ref.unwrap_or("uncommitted"),
                         "count": total_changed,
                         "showing": entries.len(),
-                        "files_truncated": truncated_files,
+                        "files_truncated": files_truncated,
                         "changes": entries,
-                    })))
+                    });
+                    if params.get("review").and_then(|v| v.as_bool()) == Some(true) {
+                        match crate::commands::diff::build_review_bundle(index, repo_root, git_ref)
+                        {
+                            Ok(bundle) => {
+                                response["review"] =
+                                    serde_json::to_value(&bundle).map_err(|e| {
+                                        LspMethodError::Internal(format!(
+                                            "serialization failed: {e}"
+                                        ))
+                                    })?;
+                            }
+                            Err(e) => response["review_error"] = e.into(),
+                        }
+                    }
+                    Ok(Some(response))
                 }
                 Err(e) => Err(LspMethodError::Internal(format!("git diff failed: {e}"))),
             }
@@ -660,22 +778,22 @@ pub fn handle_custom_method(
             let matches: Vec<_> = index
                 .files
                 .iter()
+                .filter(|f| in_focus(&f.relative_path))
                 .filter(|f| f.relative_path.to_lowercase().contains(&query))
-                .take(20)
+                .take(limit.unwrap_or(20))
                 .map(|f| serde_json::json!({"path": f.relative_path, "language": f.language}))
                 .collect();
             Ok(Some(serde_json::json!({"matches": matches})))
         }
         "cxpak/apiSurface" => {
-            let focus = params.get("focus").and_then(|v| v.as_str());
             let include = params
                 .get("include")
                 .and_then(|v| v.as_str())
                 .unwrap_or("all");
             let tokens = params
                 .get("tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5000) as usize;
+                .and_then(crate::capability::token_count)
+                .unwrap_or(5000);
             let surface = crate::intelligence::api_surface::extract_api_surface(
                 index, focus, include, tokens,
             );
@@ -684,16 +802,52 @@ pub fn handle_custom_method(
             })?))
         }
         "cxpak/deadCode" => {
-            let dead = index.dead_code_cached();
-            Ok(Some(serde_json::json!({
-                "dead_symbols": dead,
-                "total": dead.len(),
-            })))
+            let scope = focus.or_else(|| params.get("workspace").and_then(|v| v.as_str()));
+            let scoped;
+            let dead = match scope {
+                None => index.dead_code_cached(),
+                Some(f) => {
+                    scoped = crate::intelligence::dead_code::detect_dead_code(index, Some(f));
+                    &scoped
+                }
+            };
+            let shown = &dead[..limit.unwrap_or(dead.len()).min(dead.len())];
+            capped_response(
+                "dead_symbols",
+                shown,
+                dead.len(),
+                "narrow with `focus`, `workspace` or `limit`",
+            )
         }
-        "cxpak/callGraph" => Ok(Some(serde_json::json!({
-            "edges": index.call_graph.edges,
-            "total": index.call_graph.edges.len(),
-        }))),
+        "cxpak/callGraph" => {
+            let target = params.get("target").and_then(|v| v.as_str());
+            let depth = params.get("depth").and_then(|v| v.as_u64());
+            let workspace = params.get("workspace").and_then(|v| v.as_str());
+            let mut edges: Vec<_> = match target {
+                Some(t) => {
+                    let depth = depth.unwrap_or(1) as usize;
+                    index
+                        .call_neighbourhood(t, depth)
+                        .map_err(|e| LspMethodError::Internal(format!("cxpak/callGraph: {e}")))?
+                }
+                None if depth.is_some() => {
+                    return Err(LspMethodError::Internal(
+                        "cxpak/callGraph: `depth` requires `target`".into(),
+                    ));
+                }
+                None => index.call_graph.edges.iter().collect(),
+            };
+            edges.retain(|e| in_focus(&e.caller_file) || in_focus(&e.callee_file));
+            if let Some(ws) = workspace {
+                edges.retain(|e| e.caller_file.starts_with(ws) && e.callee_file.starts_with(ws));
+            }
+            capped_response(
+                "edges",
+                &edges,
+                edges.len(),
+                "narrow with `target`, `depth`, `focus` or `workspace`",
+            )
+        }
         // Deterministic graph-query (cxpak 3.0.0 Task B1; `nodes` added by
         // ADR-0202). `params` is
         // `{ "op": "nodes"|"node"|"neighbors"|"path"|"subgraph", ... }`; it is
@@ -757,15 +911,17 @@ pub fn handle_custom_method(
                 .iter()
                 .map(|f| f.relative_path.as_str())
                 .collect();
-            let result = crate::intelligence::predict::predict(
+            let depth = params.get("depth").and_then(|v| v.as_u64()).unwrap_or(3);
+            let mut result = crate::intelligence::predict::predict(
                 &refs,
                 &index.graph,
                 &index.pagerank,
                 &index.co_changes,
                 &index.test_map,
-                3,
+                depth as usize,
                 &known_files,
             );
+            result.apply_focus(focus);
             Ok(Some(serde_json::to_value(result).map_err(|e| {
                 LspMethodError::Internal(format!("serialization failed: {e}"))
             })?))
@@ -775,8 +931,9 @@ pub fn handle_custom_method(
                 .get("save_baseline")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let report =
+            let mut report =
                 crate::intelligence::drift::build_drift_report(index, repo_root, save_baseline);
+            report.apply_focus(focus);
             Ok(Some(serde_json::to_value(report).map_err(|e| {
                 LspMethodError::Internal(format!("serialization failed: {e}"))
             })?))
@@ -785,7 +942,7 @@ pub fn handle_custom_method(
             let result = crate::intelligence::security::build_security_surface(
                 index,
                 crate::intelligence::security::DEFAULT_AUTH_PATTERNS,
-                None,
+                focus,
             );
             Ok(Some(serde_json::to_value(result).map_err(|e| {
                 LspMethodError::Internal(format!("serialization failed: {e}"))
@@ -807,10 +964,9 @@ pub fn handle_custom_method(
                 .map(|d| d as usize)
                 .unwrap_or(6)
                 .min(crate::intelligence::data_flow::MAX_DEPTH);
-            // `focus` is out of scope here — it is part of the broader
-            // 11-method LSP `focus` census (cxpak#82) tracked as a
-            // follow-up, not the sink/depth hardcoding this arm fixes.
-            let result = crate::intelligence::data_flow::trace_data_flow(sym, sink, depth, index);
+            let mut result =
+                crate::intelligence::data_flow::trace_data_flow(sym, sink, depth, index);
+            result.apply_focus(focus);
             Ok(Some(serde_json::to_value(result).map_err(|e| {
                 LspMethodError::Internal(format!("serialization failed: {e}"))
             })?))

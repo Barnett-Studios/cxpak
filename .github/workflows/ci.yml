@@ -148,6 +148,7 @@ jobs:
         run: cargo check --no-default-features
       - name: The minimal library (one grammar)
         run: cargo check --no-default-features --features lang-rust
+      - run: cargo check --no-default-features --features lsp,lang-rust,embeddings
       - name: The plugin loader, which no default build compiles
         run: |
           cargo test --features plugins --lib plugin::

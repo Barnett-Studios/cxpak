@@ -101,6 +101,47 @@ impl CallGraph {
         Self::default()
     }
 
+    /// Edges within `depth` hops of the files touched by edges whose file or
+    /// symbol names contain `target`. A depth of 0 is treated as 1.
+    pub fn neighbourhood(&self, target: &str, depth: usize) -> Vec<&CallEdge> {
+        let mut files: std::collections::HashSet<&str> = self
+            .edges
+            .iter()
+            .filter(|e| {
+                [
+                    &e.caller_file,
+                    &e.callee_file,
+                    &e.caller_symbol,
+                    &e.callee_symbol,
+                ]
+                .iter()
+                .any(|name| name.contains(target))
+            })
+            .flat_map(|e| [e.caller_file.as_str(), e.callee_file.as_str()])
+            .collect();
+        for _ in 1..depth {
+            let next: Vec<&str> = self
+                .edges
+                .iter()
+                .filter(|e| {
+                    files.contains(e.caller_file.as_str()) || files.contains(e.callee_file.as_str())
+                })
+                .flat_map(|e| [e.caller_file.as_str(), e.callee_file.as_str()])
+                .filter(|f| !files.contains(f))
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            files.extend(next);
+        }
+        self.edges
+            .iter()
+            .filter(|e| {
+                files.contains(e.caller_file.as_str()) && files.contains(e.callee_file.as_str())
+            })
+            .collect()
+    }
+
     /// Returns all callers of a given symbol in a given file.
     pub fn callers_of(&self, file: &str, symbol: &str) -> Vec<&CallEdge> {
         self.edges
