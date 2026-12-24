@@ -95,6 +95,14 @@ impl From<std::io::Error> for IpcError {
 }
 
 impl IpcError {
+    /// What the caller of a failed request can do about it.
+    pub fn next_step(&self) -> &'static str {
+        match self {
+            IpcError::RequestLimit(_) | IpcError::FrameTooLarge(_) => NARROW_HINT,
+            _ => "The next call connects again or starts a new server.",
+        }
+    }
+
     /// The server vanished mid-exchange (idle shutdown between probe and accept). One retry of
     /// server discovery is worthwhile; any other error is not.
     pub fn is_disconnect(&self) -> bool {

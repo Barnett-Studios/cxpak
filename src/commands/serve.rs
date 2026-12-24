@@ -2849,15 +2849,18 @@ impl SharedSession {
                         Err(e) if e.is_disconnect() => shared_server_error(
                             request,
                             "the shared index server closed the connection",
+                            &e,
                         ),
                         Err(e) => shared_server_error(
                             request,
                             &format!("the shared index server failed: {e}"),
+                            &e,
                         ),
                     },
                     Err(e) => shared_server_error(
                         request,
                         &format!("the shared index server cannot be reached: {e}"),
+                        &e,
                     ),
                 }
             }
@@ -2878,10 +2881,10 @@ impl SharedSession {
 }
 
 /// The answer to a call the shared server did not serve.
-fn shared_server_error(request: &Value, what: &str) -> Value {
+fn shared_server_error(request: &Value, what: &str, error: &crate::daemon::ipc::IpcError) -> Value {
     let text = format!(
         "cxpak: {what}. This session does not build its own index. {}",
-        crate::daemon::ipc::NARROW_HINT
+        error.next_step()
     );
     eprintln!("{text}");
     mcp_tool_error(request.get("id").cloned(), &text)
@@ -3747,6 +3750,9 @@ fn parse_message(line: &str) -> Result<Value, Value> {
             -32600,
             "Batch requests are not supported",
         ));
+    }
+    if message.get("id").is_none() && message.get("method").is_none() {
+        return Err(mcp_error_response(None, -32600, "Invalid request"));
     }
     Ok(message)
 }
@@ -8388,6 +8394,23 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(answered(&messages), (0..500).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_message_with_neither_id_nor_method_is_an_invalid_request() {
+        let input = "{}\n{\"jsonrpc\":\"2.0\"}\n5\n";
+        let mut output = Vec::new();
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |_| unreachable!()).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        for reply in replies {
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+            assert!(reply["id"].is_null(), "{reply}");
+        }
     }
 
     #[test]

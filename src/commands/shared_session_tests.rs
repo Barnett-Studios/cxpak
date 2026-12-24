@@ -81,6 +81,16 @@ fn assert_error_without_build(response: &Value, id: u64, parts: &[&str]) {
     }
 }
 
+/// The error tells the caller to try again, not to change the request.
+fn assert_reconnect_hint(response: &Value) {
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("The next call connects again or starts a new server."),
+        "{text}"
+    );
+    assert!(!text.contains("Narrow"), "{text}");
+}
+
 #[test]
 fn oversized_reply_is_an_error_naming_the_limit() {
     let fake = fake(|mut s, _, hello| {
@@ -174,7 +184,8 @@ fn server_that_stops_answering_is_an_error() {
     let started = std::time::Instant::now();
     let response = fake.session(timeouts()).tools_call(&request(1));
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_error_without_build(&response, 1, &["did not answer a status check", "focus"]);
+    assert_error_without_build(&response, 1, &["did not answer a status check"]);
+    assert_reconnect_hint(&response);
 }
 
 #[test]
@@ -192,11 +203,9 @@ fn server_that_closes_the_connection_is_an_error_and_is_reconnected_to() {
         );
     });
     let mut session = fake.session(timeouts());
-    assert_error_without_build(
-        &session.tools_call(&request(1)),
-        1,
-        &["closed the connection"],
-    );
+    let closed = session.tools_call(&request(1));
+    assert_error_without_build(&closed, 1, &["closed the connection"]);
+    assert_reconnect_hint(&closed);
     assert_eq!(session.tools_call(&request(2))["result"], "back");
     assert_eq!(INDEX_BUILDS.with(|c| c.get()), 0);
 }
@@ -210,7 +219,9 @@ fn server_gone_after_attaching_is_an_error_and_not_a_fallback() {
     let mut session = fake.session(timeouts());
     session.tools_call(&request(1));
     std::fs::remove_file(fake.dir.path().join("s.sock")).unwrap();
-    assert_error_without_build(&session.tools_call(&request(2)), 2, &["cannot be reached"]);
+    let gone = session.tools_call(&request(2));
+    assert_error_without_build(&gone, 2, &["cannot be reached"]);
+    assert_reconnect_hint(&gone);
 }
 
 #[test]
