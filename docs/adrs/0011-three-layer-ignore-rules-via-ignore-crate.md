@@ -61,7 +61,8 @@ differently:
    convenience: before it, the only thing between a committed private key and a context bundle was
    whether the user's gitignore happened to cover it. It lives in `CREDENTIAL_IGNORES`
    (`src/scanner/defaults.rs`), judges files only, never directories, ignores case, and
-   qualifies a name by its tool's folder where the name alone is ordinary (`.docker/config.json`).
+   qualifies a name by its tool's folder where the name alone is ordinary (`.docker/config.json`). Folder
+   patterns also match when the scan root lies inside the folder.
    `tests/fixtures/secret_file_names.txt` is the independent measure of its coverage: names taken
    from tool documentation, plus the known gaps and why each stays visible. Accepted costs:
    `*.env` also hides files such as `sample.env` and `versions.env`, `*.tfvars` hides committed

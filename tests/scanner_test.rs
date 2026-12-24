@@ -346,6 +346,43 @@ fn auth_json_is_excluded_at_the_repository_root_only() {
     assert_eq!(scanned_paths(tmp.path()), ordinary);
 }
 
+/// (scan root, credential file below it): the pattern's folder is partly or wholly the root's.
+const IN_TOOL_FOLDER: &[(&str, &str)] = &[
+    (".kube", "config"),
+    (".dbeaver", "credentials-config.json"),
+    (".docker", "config.json"),
+    (".config", "composer/auth.json"),
+    (".aws/sso", "cache/0a1b.json"),
+    ("etc/kubernetes", "admin.conf"),
+];
+
+#[test]
+fn folder_patterns_hold_when_the_scan_root_is_inside_the_folder() {
+    for (folder, file) in IN_TOOL_FOLDER {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("real path").join(folder);
+        std::fs::create_dir_all(root.join(".git")).expect("create .git");
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).expect("create parent");
+        std::fs::write(root.join(file), "placeholder\n").expect("write fixture file");
+        std::fs::write(root.join("notes.txt"), "placeholder\n").expect("write fixture file");
+        assert_eq!(scanned_paths(&root), ["notes.txt"], "{folder}/{file}");
+    }
+}
+
+#[test]
+fn a_repository_below_a_tool_folder_name_keeps_its_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp
+        .path()
+        .canonicalize()
+        .expect("real path")
+        .join("containers/project");
+    std::fs::create_dir_all(root.join(".git")).expect("create .git");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/auth.json"), "{}\n").expect("write fixture file");
+    assert_eq!(scanned_paths(&root), ["src/auth.json"]);
+}
+
 #[test]
 fn every_known_gap_is_still_a_gap() {
     let (_, gaps) = secret_name_corpus();

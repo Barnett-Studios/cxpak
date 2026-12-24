@@ -260,6 +260,46 @@ async fn hover_judges_capitals_under_non_ascii_folders() {
     }
 }
 
+/// (scan root, credential file below it): the pattern's folder is partly or wholly the root's.
+const IN_TOOL_FOLDER: &[(&str, &str)] = &[
+    (".kube", "config"),
+    (".dbeaver", "credentials-config.json"),
+    (".docker", "config.json"),
+    (".config", "composer/auth.json"),
+    (".aws/sso", "cache/0a1b.json"),
+    ("etc/kubernetes", "admin.conf"),
+];
+
+#[tokio::test]
+async fn hover_and_watcher_skip_a_credential_file_from_inside_its_folder() {
+    use cxpak::daemon::watcher::FileChange;
+
+    for (folder, file) in IN_TOOL_FOLDER {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo_root = dir.path().join(folder);
+        std::fs::create_dir_all(&repo_root).unwrap();
+        git2::Repository::init(&repo_root).unwrap();
+        write(&repo_root, "src/lib.rs", "pub fn zebra_symbol() {}\n");
+        let root = cxpak::lsp::workspace_root(&repo_root).unwrap();
+        let (service, shared) = serve(&root);
+        write(&root, file, PROBE);
+        write(&root, "notes.txt", PROBE);
+
+        assert!(hovers(&service, uri(&root, "notes.txt")).await);
+        assert!(!hovers(&service, uri(&root, file)).await, "{folder}/{file}");
+
+        let changes = [FileChange::Created(root.join(file))];
+        assert!(
+            cxpak::commands::serve::process_watcher_changes(&changes, &root, &shared).is_none(),
+            "{folder}/{file}"
+        );
+        let changes = [FileChange::Created(root.join("notes.txt"))];
+        assert!(
+            cxpak::commands::serve::process_watcher_changes(&changes, &root, &shared).is_some()
+        );
+    }
+}
+
 #[test]
 fn lsp_diff_omits_credential_files() {
     let (_dir, root) = workspace();

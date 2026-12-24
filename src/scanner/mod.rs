@@ -2,7 +2,7 @@ pub mod defaults;
 
 use std::collections::HashSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::OverrideBuilder;
@@ -33,12 +33,13 @@ pub fn build_credential_matcher(root: &Path) -> Result<Gitignore, ignore::Error>
 
 /// Is `path` excluded as credential material, per `matcher` (built by
 /// [`build_credential_matcher`])? Names match ignoring case. A pattern without `/` judges
-/// the basename alone; a `**/folder/name` pattern also requires the parent folders. See that
-/// function's doc for why a directory must never reach this check.
+/// the basename alone; a `**/folder/name` pattern also requires the parent folders, which may
+/// lie above the matcher's root; `/name` requires the file to sit at that root. See
+/// [`build_credential_matcher`] for why a directory must never reach this check.
 ///
-/// Both `path` and the file it resolves to are judged, so a symlink to a credential file is
-/// credential material too.
-/// A relative `path` resolves against the current directory.
+/// `path`, its absolute spelling and the real path it resolves to are all judged, so a
+/// symlink to a credential file is credential material too. The file need not exist. A
+/// relative `path` resolves against the current directory.
 ///
 /// A recognised source extension (`detect_language(path).is_some()`) exempts ONLY a
 /// suffix-glob match (the `id_*_*` family — gitignore glob has no "stop before a dot"
@@ -46,10 +47,34 @@ pub fn build_credential_matcher(root: &Path) -> Result<Gitignore, ignore::Error>
 /// EXACT filename match (`credentials.json`, `kubeconfig`, …) is never exempted this way:
 /// the whole name is deliberate, not a coincidental prefix collision.
 pub fn is_credential_match(matcher: &Gitignore, path: &Path) -> bool {
-    is_credential_name(matcher, path)
-        || path
-            .canonicalize()
-            .is_ok_and(|real| is_credential_name(matcher, &real))
+    if is_credential_name(matcher, path) {
+        return true;
+    }
+    let Ok(full) = std::path::absolute(path) else {
+        return false;
+    };
+    // The deepest ancestor that exists carries the symlinks of a path that may not.
+    let real = full.ancestors().find_map(|ancestor| {
+        let rest = full.strip_prefix(ancestor).ok()?;
+        // Collected from components: joining an empty rest leaves a trailing separator.
+        let real = ancestor.canonicalize().ok()?.join(rest);
+        Some(real.components().collect::<PathBuf>())
+    });
+    let real = real.filter(|real| *real != full);
+    let matched = [Some(&full), real.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|spelling| {
+            // Without its root the matcher cannot strip its own prefix, so folder patterns
+            // see every parent.
+            let unrooted: PathBuf = spelling
+                .components()
+                .filter(|part| matches!(part, Component::Normal(_)))
+                .collect();
+            is_credential_name(matcher, &unrooted)
+                || (spelling != path && is_credential_name(matcher, spelling))
+        });
+    matched
 }
 
 /// Paths, relative to `root`, that `diff` must not show: both names of a change whose old or new
