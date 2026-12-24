@@ -10,6 +10,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use cxpak::budget::counter::TokenCounter;
 use cxpak::index::CodebaseIndex;
 use cxpak::parser::language::{Import, ParseResult};
+use cxpak::relevance::{MultiSignalScorer, RelevanceMode};
 use cxpak::scanner::ScannedFile;
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -129,5 +130,22 @@ fn bench_indexing(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_indexing);
+/// Time only scoring a prebuilt sparse import graph, not parsing or index construction.
+fn bench_score_all(c: &mut Criterion) {
+    let mut group = c.benchmark_group("score_all");
+    let counter = TokenCounter::new();
+    for n in [500, 1_000, 2_000] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (files, parses) = synth_repo(dir.path(), n);
+        let index = CodebaseIndex::build(files, parses, &counter);
+        let scorer = MultiSignalScorer::new_for_index(&index).with_mode(RelevanceMode::Inert);
+        group.throughput(criterion::Throughput::Elements(n as u64));
+        group.bench_function(n.to_string(), |b| {
+            b.iter(|| scorer.score_all(black_box("module configuration"), &index))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_indexing, bench_score_all);
 criterion_main!(benches);
