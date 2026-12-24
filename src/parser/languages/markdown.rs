@@ -60,7 +60,7 @@ impl MarkdownLanguage {
 
 impl LanguageSupport for MarkdownLanguage {
     fn ts_language(&self) -> TsLanguage {
-        tree_sitter_markdown_updated::language()
+        crate::parser::vendored_grammars::markdown()
     }
 
     fn name(&self) -> &str {
@@ -163,7 +163,7 @@ mod tests {
     fn make_parser() -> tree_sitter::Parser {
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&tree_sitter_markdown_updated::language())
+            .set_language(&crate::parser::vendored_grammars::markdown())
             .expect("failed to set language");
         parser
     }

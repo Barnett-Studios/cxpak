@@ -1,5 +1,9 @@
+#[cfg(test)]
+mod grammar_hash;
 pub mod language;
 pub mod languages;
+#[cfg(any(feature = "lang-markdown", feature = "lang-scss"))]
+mod vendored_grammars;
 
 use language::LanguageSupport;
 use std::collections::HashMap;

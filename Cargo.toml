@@ -13,7 +13,15 @@ categories = ["command-line-utilities", "development-tools"]
 # (see doc.rust-lang.org/cargo/commands/cargo-install.html "Configuration
 # Discovery"), but stripping the dir from the tarball keeps source-browsers
 # from being misled.
-exclude = [".cargo", "vendor"]
+exclude = [
+    ".cargo",
+    # Of `vendor/`, the package carries what `build.rs` compiles and the licences.
+    "vendor/esaxx-rs",
+    "vendor/*/*.md",
+    "vendor/*/grammar.js",
+    "vendor/*/queries",
+    "vendor/*/src/*.json",
+]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -38,9 +46,7 @@ tree-sitter-swift = { version = "0.7", optional = true }
 tree-sitter-kotlin-ng = { version = "1.1.0", optional = true }
 tree-sitter-bash = { version = "0.25", optional = true }
 tree-sitter-css = { version = "0.25", optional = true }
-tree-sitter-scss = { version = "1.0", optional = true }
 tree-sitter-php = { version = "0.24", optional = true }
-tree-sitter-markdown-updated = { version = "0.1", optional = true }
 tree-sitter-json = { version = "0.24", optional = true }
 tree-sitter-yaml = { version = "0.7", optional = true }
 tree-sitter-toml-updated = { version = "0.20", optional = true }
@@ -128,6 +134,9 @@ tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_support
 [target.'cfg(all(not(target_env = "msvc"), not(target_os = "linux")))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 # Self dev-dependency so integration tests (tests/*.rs) see `cxpak::test_support`
 # with the `test-support` feature on, while the release build never enables it.
@@ -181,9 +190,9 @@ lang-swift = ["dep:tree-sitter-swift"]
 lang-kotlin = ["dep:tree-sitter-kotlin-ng"]
 lang-bash = ["dep:tree-sitter-bash"]
 lang-css = ["dep:tree-sitter-css"]
-lang-scss = ["dep:tree-sitter-scss"]
+lang-scss = []
 lang-php = ["dep:tree-sitter-php"]
-lang-markdown = ["dep:tree-sitter-markdown-updated"]
+lang-markdown = []
 lang-json = ["dep:tree-sitter-json"]
 lang-yaml = ["dep:tree-sitter-yaml"]
 lang-toml = ["dep:tree-sitter-toml-updated"]
@@ -287,32 +296,14 @@ debug = false
 debug = "line-tables-only"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Vendored patches for the x86_64-pc-windows-msvc build.  Both crates pass a
-# GCC/Clang-only flag to the compiler via cc's raw `.flag()`, which MSVC's
-# cl.exe rejects — breaking the Windows build.  Each vendored copy is byte-
-# identical except `.flag()` -> `.flag_if_supported()` (kept on GCC/Clang where
-# the flag is valid, probed-and-dropped on MSVC).  Remove once fixed upstream.
-# Excluded from the published crate (see `exclude` above).
-#   - tree-sitter-scss 1.0.0: `-Wno-unused-parameter` (cl error D8021)
-#   - esaxx-rs 0.1.10:        `-std=c++11` (ungated for non-macOS; cl defaults
-#                             to c++14, a superset, so dropping it is safe)
-# ─────────────────────────────────────────────────────────────────────────────
+# All install channels build the same grammar sources: `build.rs` compiles
+# `vendor/tree-sitter-markdown-updated` and `vendor/tree-sitter-scss`, and both
+# ship in the published package.  See docs/adrs/0217.
 #
-# tree-sitter-markdown-updated 0.1.0 is vendored for a different reason: its
-# external scanner writes the parse state into tree-sitter's 1024-byte
-# serialization buffer BEFORE testing that it fits, so a sufficiently nested or
-# delimiter-dense markdown file overruns that buffer.  The grammar is built with
-# TREE_SITTER_MARKDOWN_AVOID_CRASH, which turns the (too-late) bounds assert
-# into `throw 1` — and the scanner is `extern "C"`, so that exception cannot
-# cross back into Rust and the process dies in std::terminate.  One markdown
-# file therefore killed `cxpak serve` at startup with no message naming it.
-# The vendored copy makes "the state always fits" an invariant: the scanner
-# refuses to push state it could not serialize, so the bound is enforced before
-# anything is written.  See vendor/tree-sitter-markdown-updated/PATCH.md.
-# Upstream (github.com/c-gamble/tree-sitter-markdown) has issues disabled and
-# 0.1.0 is its only crates.io release.
+# `cargo publish` drops `[patch]`, so only patches that change nothing in the
+# code our features compile belong here.  `vendor/esaxx-rs` replaces `-std=c++11`
+# with `.flag_if_supported()` for MSVC; its C++ is behind the `cpp` feature,
+# which `tokenizers` does not enable for us.
 # ─────────────────────────────────────────────────────────────────────────────
 [patch.crates-io]
-tree-sitter-scss = { path = "vendor/tree-sitter-scss" }
 esaxx-rs = { path = "vendor/esaxx-rs" }
-tree-sitter-markdown-updated = { path = "vendor/tree-sitter-markdown-updated" }

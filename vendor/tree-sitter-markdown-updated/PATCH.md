@@ -7,7 +7,7 @@ Upstream is <https://github.com/c-gamble/tree-sitter-markdown>, a fork of
 `scanner.cc`. **Issues are disabled on that repository and 0.1.0 is its only
 crates.io release**, so there is nowhere to send this.
 
-Wired in through `[patch.crates-io]` in the workspace `Cargo.toml`.
+Compiled by cxpak's own `build.rs`.
 
 ## The fault
 
@@ -37,7 +37,7 @@ That buffer is 1024 bytes and three of the four components grow with the
 document, so the check ran on a buffer that had already been overrun. **This is
 a buffer overflow, and the input controls how far it goes.**
 
-`bindings/rust/build.rs` defines `TREE_SITTER_MARKDOWN_AVOID_CRASH`, which makes
+The build script defines `TREE_SITTER_MARKDOWN_AVOID_CRASH`, which makes
 `TREE_SITTER_MARKDOWN_ASSERT` throw. The scanner is `extern "C"`, so the
 exception could not reach the Rust host: `std::terminate`. The guard that
 catches it existed, but only on `scan` — `serialize` and `deserialize` had none.
@@ -92,9 +92,8 @@ parses correctly.
   asserted; the two block-opening sites made to refuse coherently; `serialize`
   and `deserialize` guarded like `scan` already was.
 - `inline_scan.cc` — see below.
-- `bindings/rust/build.rs` — watches every file under
-  `src/tree_sitter_markdown/` (`scanner.cc` `#include`s them all, and watching
-  only `scanner.cc` left edits to the rest silently uncompiled), and honours
+- cxpak's `build.rs` — watches every file under `src/` (`scanner.cc`
+  `#include`s the files in `src/tree_sitter_markdown/`), and honours
   `TREE_SITTER_MARKDOWN_REPORT_SIZE=1` to print the state size per token, which
   is how the table above was measured.
 

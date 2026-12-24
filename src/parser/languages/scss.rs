@@ -113,7 +113,7 @@ impl ScssLanguage {
 
 impl LanguageSupport for ScssLanguage {
     fn ts_language(&self) -> TsLanguage {
-        tree_sitter_scss::language()
+        crate::parser::vendored_grammars::scss()
     }
 
     fn name(&self) -> &str {
@@ -235,7 +235,7 @@ mod tests {
     fn make_parser() -> tree_sitter::Parser {
         let mut parser = tree_sitter::Parser::new();
         parser
-            .set_language(&tree_sitter_scss::language())
+            .set_language(&crate::parser::vendored_grammars::scss())
             .expect("failed to set language");
         parser
     }
