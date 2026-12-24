@@ -29,6 +29,48 @@
 
 pub mod adapter;
 
+use serde_json::Value;
+
+/// A token budget given as a JSON number or as a string such as `"50k"`.
+pub fn token_count(value: &Value) -> Option<usize> {
+    match value.as_u64() {
+        Some(n) => usize::try_from(n).ok(),
+        None => crate::cli::parse_token_count(value.as_str()?).ok(),
+    }
+}
+
+/// Rejects a request parameter whose value has the wrong type or is outside its
+/// allowed set. `null` counts as absent.
+pub fn validate_params(params: &Value) -> Result<(), String> {
+    let Some(map) = params.as_object() else {
+        return Ok(());
+    };
+    for (name, value) in map.iter().filter(|(_, v)| !v.is_null()) {
+        let (valid, expected) = match name.as_str() {
+            "depth" | "limit" | "context_lines" | "max_files" | "max_bytes_per_file" => {
+                (value.is_u64(), "a non-negative integer")
+            }
+            "tokens" => (
+                token_count(value).is_some(),
+                "a token count such as 5000 or \"50k\"",
+            ),
+            "focus" | "workspace" | "target" | "ref" | "git_ref" | "sink" => {
+                (value.is_string(), "a string")
+            }
+            "save_baseline" | "review" => (value.is_boolean(), "a boolean"),
+            "include" => (
+                matches!(value.as_str(), Some("all" | "symbols" | "routes")),
+                "one of all, symbols, routes",
+            ),
+            _ => continue,
+        };
+        if !valid {
+            return Err(format!("`{name}` must be {expected}, got {value}"));
+        }
+    }
+    Ok(())
+}
+
 /// The five projection surfaces a capability can be exposed on.
 ///
 /// Each flag is an independent declaration: a capability is on a surface iff the
@@ -248,7 +290,7 @@ fn build_catalog() -> Vec<Capability> {
             "overview",
             "Structured overview of the codebase (files, tokens, languages).",
             Intent::Context,
-            &["tokens", "focus"],
+            &["focus"],
             false,
             s(true, true, false, false, false),
         ),
@@ -323,7 +365,7 @@ fn build_catalog() -> Vec<Capability> {
             "trace",
             "Trace a symbol through the codebase dependency graph.",
             Intent::Graph,
-            &["target", "tokens", "focus"],
+            &["target", "focus"],
             false,
             s(true, true, false, false, false),
         ),

@@ -61,8 +61,8 @@ be **removed in a future release**. Migrate to the intent-tool + `op` form.
 |---|---|---|---|
 | `cxpak_auto_context` | `cxpak_context` | `context` | add `op`; params unchanged (`task`, `tokens`, `focus`, `mode`, `cost_model`, …) |
 | `cxpak_context_diff` | `cxpak_review` | `review` | add `op`; params unchanged (`since`, `focus`) |
-| `cxpak_overview` | `cxpak_context` | `overview` | add `op`; params unchanged (`tokens`, `focus`) |
-| `cxpak_trace` | `cxpak_graph` | `trace` | add `op`; params unchanged (`target`, `tokens`, `focus`) |
+| `cxpak_overview` | `cxpak_context` | `overview` | add `op`; `focus` (`tokens` was never applied and is no longer declared) |
+| `cxpak_trace` | `cxpak_graph` | `trace` | add `op`; `target`, `focus` (`tokens` was never applied and is no longer declared) |
 | `cxpak_diff` | `cxpak_review` | `diff` | add `op`; params unchanged (`git_ref`, `tokens`, `focus`, `review`) |
 | `cxpak_stats` | `cxpak_context` | `stats` | add `op`; params unchanged (`focus`) |
 | `cxpak_context_for_task` | `cxpak_context` | `context_for_task` | add `op`; params unchanged (`task`, `limit`, `focus`) |

@@ -3830,6 +3830,20 @@ fn dispatch_capability_op(
     repo_path: &Path,
     snapshot: &SharedSnapshot,
 ) -> Value {
+    // `tokens` is not validated: an unparseable MCP budget selects the default.
+    // Every op reads it as a string.
+    let mut args = args.clone();
+    let tokens = args.as_object_mut().and_then(|map| map.remove("tokens"));
+    if let Err(e) = crate::capability::validate_params(&args) {
+        return mcp_tool_error(id, &format!("Error: {e}"));
+    }
+    if let Some(value) = tokens {
+        args["tokens"] = match value.as_u64() {
+            Some(n) => json!(n.to_string()),
+            None => value,
+        };
+    }
+    let args = &args;
     match op {
         // ---- Newly MCP-surfaced cores (B1 graph, C1 retrieval, C3 data) -----
         "graph" => {
@@ -4067,6 +4081,15 @@ fn dispatch_capability_op(
             } else {
                 vec![]
             };
+
+            let symbol_matches: Vec<_> = symbol_matches
+                .into_iter()
+                .filter(|(file, _)| matches_focus(file, focus))
+                .collect();
+            let content_matches: Vec<_> = content_matches
+                .into_iter()
+                .filter(|path| matches_focus(path, focus))
+                .collect();
 
             let found = !symbol_matches.is_empty() || !content_matches.is_empty();
 
@@ -4764,60 +4787,9 @@ fn dispatch_capability_op(
             let workspace = args.get("workspace").and_then(|w| w.as_str());
             let cg = &index.call_graph;
 
-            // BFS from the seed files/symbols up to `depth` hops.
-            // If no target is given, all edges are considered seeds (depth=1 returns all).
-            let seed_edges: Vec<&crate::intelligence::call_graph::CallEdge> = cg
-                .edges
-                .iter()
-                .filter(|e| {
-                    if let Some(t) = target {
-                        e.caller_file.contains(t)
-                            || e.callee_file.contains(t)
-                            || e.caller_symbol.contains(t)
-                            || e.callee_symbol.contains(t)
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-
-            // BFS: collect files reachable within `depth` hops from seed edges.
-            let filtered: Vec<&crate::intelligence::call_graph::CallEdge> = if target.is_some() {
-                let mut reachable: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut frontier: Vec<String> = seed_edges
-                    .iter()
-                    .flat_map(|e| [e.caller_file.clone(), e.callee_file.clone()])
-                    .collect();
-                for f in &frontier {
-                    reachable.insert(f.clone());
-                }
-                for _ in 0..depth.saturating_sub(1) {
-                    let next: Vec<String> = cg
-                        .edges
-                        .iter()
-                        .filter(|e| {
-                            reachable.contains(&e.caller_file) || reachable.contains(&e.callee_file)
-                        })
-                        .flat_map(|e| [e.caller_file.clone(), e.callee_file.clone()])
-                        .filter(|f| !reachable.contains(f))
-                        .collect();
-                    if next.is_empty() {
-                        break;
-                    }
-                    frontier = next;
-                    for f in &frontier {
-                        reachable.insert(f.clone());
-                    }
-                }
-                cg.edges
-                    .iter()
-                    .filter(|e| {
-                        reachable.contains(&e.caller_file) && reachable.contains(&e.callee_file)
-                    })
-                    .collect()
-            } else {
-                seed_edges
+            let filtered: Vec<&crate::intelligence::call_graph::CallEdge> = match target {
+                Some(t) => cg.neighbourhood(t, depth),
+                None => cg.edges.iter().collect(),
             };
 
             // Apply focus filter
@@ -4942,21 +4914,7 @@ fn dispatch_capability_op(
                 depth,
                 &known_files,
             );
-            // Apply focus filter: keep only impact entries whose path starts with prefix
-            if let Some(focus_prefix) = focus {
-                result
-                    .structural_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .historical_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .call_impact
-                    .retain(|entry| entry.path.starts_with(focus_prefix));
-                result
-                    .test_impact
-                    .retain(|tp| tp.test_file.starts_with(focus_prefix));
-            }
+            result.apply_focus(focus);
             mcp_tool_result(
                 id,
                 &serde_json::to_string_pretty(&result).unwrap_or_default(),
