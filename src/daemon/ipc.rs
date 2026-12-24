@@ -32,7 +32,8 @@ pub const OUTPUT_ENV_VARS: &[&str] = &[
     "USERPROFILE",
 ];
 
-/// Failure of the shared-server transport. Every variant means "fall back to the in-process index".
+/// Failure of the shared-server transport. Before a session is attached it means "index
+/// in-process"; afterwards it is the call's error.
 #[derive(Debug)]
 pub enum IpcError {
     Io(std::io::Error),
@@ -46,6 +47,10 @@ pub enum IpcError {
     Rejected(String),
     /// No shared server can be used here (opt-out, unsafe run dir, unsupported platform).
     Unavailable(String),
+    /// No reply arrived within the limit for one request.
+    RequestLimit(Duration),
+    /// The server did not answer a status check within this time.
+    Unresponsive(Duration),
 }
 
 impl std::fmt::Display for IpcError {
@@ -54,10 +59,26 @@ impl std::fmt::Display for IpcError {
             IpcError::Io(e) => write!(f, "io error: {e}"),
             IpcError::Timeout => f.write_str("timed out"),
             IpcError::Closed => f.write_str("connection closed"),
-            IpcError::FrameTooLarge(n) => write!(f, "frame of {n} bytes exceeds the limit"),
+            IpcError::FrameTooLarge(n) => {
+                write!(
+                    f,
+                    "frame of {n} bytes exceeds the {MAX_FRAME_BYTES} byte limit"
+                )
+            }
             IpcError::Protocol(m) => write!(f, "protocol error: {m}"),
             IpcError::Rejected(m) => write!(f, "server rejected the handshake: {m}"),
             IpcError::Unavailable(m) => write!(f, "unavailable: {m}"),
+            IpcError::RequestLimit(limit) => write!(
+                f,
+                "no reply within the {} s limit for one request ({})",
+                limit.as_secs_f64(),
+                super::index_server::ENV_REQUEST_TIMEOUT_SECS
+            ),
+            IpcError::Unresponsive(wait) => write!(
+                f,
+                "the server did not answer a status check within {} s",
+                wait.as_secs_f64()
+            ),
         }
     }
 }
@@ -267,7 +288,12 @@ pub struct HandshakeReply {
 pub struct Timeouts {
     pub connect: Duration,
     pub handshake: Duration,
+    /// Overall limit for one request, however alive the server is.
     pub request: Duration,
+    /// How often a pending request checks that the server is still alive.
+    pub status_interval: Duration,
+    /// How long one such check may take.
+    pub status_wait: Duration,
 }
 
 impl Default for Timeouts {
@@ -275,7 +301,9 @@ impl Default for Timeouts {
         Self {
             connect: Duration::from_secs(2),
             handshake: Duration::from_secs(2),
-            request: Duration::from_secs(120),
+            request: Duration::from_secs(30 * 60),
+            status_interval: Duration::from_secs(5),
+            status_wait: Duration::from_secs(10),
         }
     }
 }
@@ -296,26 +324,6 @@ pub trait SharedIndexTransport {
     ) -> Result<Box<dyn SharedIndexConnection>, IpcError>;
 }
 
-/// Request/response over any byte stream.
-pub struct StreamConnection<S: Read + Write + Send> {
-    stream: S,
-}
-
-impl<S: Read + Write + Send> StreamConnection<S> {
-    pub fn new(stream: S) -> Self {
-        Self { stream }
-    }
-}
-
-impl<S: Read + Write + Send> SharedIndexConnection for StreamConnection<S> {
-    fn call(&mut self, request: &Value) -> Result<Value, IpcError> {
-        let body = serde_json::to_vec(request).map_err(|e| IpcError::Protocol(e.to_string()))?;
-        write_frame(&mut self.stream, &body)?;
-        let reply = read_frame(&mut self.stream)?;
-        serde_json::from_slice(&reply).map_err(|e| IpcError::Protocol(e.to_string()))
-    }
-}
-
 /// Client half of the handshake over an already connected stream.
 pub fn client_handshake(
     stream: &mut (impl Read + Write),
@@ -331,6 +339,10 @@ pub fn client_handshake(
         Err(IpcError::Rejected(reply.reason.unwrap_or_default()))
     }
 }
+
+/// How to make a request cheaper, for error texts.
+pub const NARROW_HINT: &str =
+    "Narrow the request with `focus`, `target`, `depth`, `limit` or `tokens`.";
 
 /// Server half: read the client handshake, check it against `expected` and `admit`, reply.
 pub fn server_handshake(
@@ -356,10 +368,12 @@ pub fn server_handshake(
     verdict.map_err(IpcError::Rejected)
 }
 
-/// Serve one admitted connection: every request frame is answered by `respond`. Returns `Ok(())`
-/// when the client closes cleanly.
+/// Serve one admitted connection: every request frame is answered by `respond`, and a response
+/// above `max_reply` bytes is replaced by a tool error. Returns `Ok(())` when the client closes
+/// cleanly.
 pub fn serve_requests(
     stream: &mut (impl Read + Write),
+    max_reply: u64,
     respond: &mut dyn FnMut(&Value) -> Value,
 ) -> Result<(), IpcError> {
     loop {
@@ -370,8 +384,19 @@ pub fn serve_requests(
         };
         let request: Value = serde_json::from_slice(&frame)
             .map_err(|e| IpcError::Protocol(format!("bad request frame: {e}")))?;
-        let body = serde_json::to_vec(&respond(&request))
+        let mut body = serde_json::to_vec(&respond(&request))
             .map_err(|e| IpcError::Protocol(e.to_string()))?;
+        if body.len() as u64 > max_reply {
+            let error = crate::commands::serve::mcp_tool_error(
+                request.get("id").cloned(),
+                &format!(
+                    "cxpak: the reply is {} bytes, above the {max_reply} byte limit of one shared \
+                     index server reply. {NARROW_HINT}",
+                    body.len()
+                ),
+            );
+            body = serde_json::to_vec(&error).map_err(|e| IpcError::Protocol(e.to_string()))?;
+        }
         write_frame(stream, &body)?;
     }
 }
@@ -382,6 +407,128 @@ pub struct UnixTransport {
     pub path: std::path::PathBuf,
 }
 
+/// `connect` on a full accept backlog blocks with no timeout API, so it runs on a helper thread
+/// the caller abandons on expiry.
+#[cfg(unix)]
+fn connect_within(path: &Path, wait: Duration) -> Result<std::os::unix::net::UnixStream, IpcError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::os::unix::net::UnixStream::connect(path));
+    });
+    match rx.recv_timeout(wait) {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(IpcError::Io(e)),
+        Err(_) => Err(IpcError::Timeout),
+    }
+}
+
+/// macOS refuses socket options once the peer has closed; the next read or write then returns at
+/// once, so that refusal is not a failure.
+#[cfg(unix)]
+fn set_deadlines(stream: &std::os::unix::net::UnixStream, wait: Duration) -> Result<(), IpcError> {
+    for set in [
+        stream.set_read_timeout(Some(wait)),
+        stream.set_write_timeout(Some(wait)),
+    ] {
+        match set {
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidInput => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// An attached Unix socket session.
+#[cfg(unix)]
+struct UnixConnection {
+    stream: std::os::unix::net::UnixStream,
+    path: std::path::PathBuf,
+    hello: Handshake,
+    timeouts: Timeouts,
+}
+
+#[cfg(unix)]
+impl UnixConnection {
+    /// The handshake on a second connection, which the server answers while a request is running.
+    /// Any answer counts, including a connection dropped at the server's client limit; only a
+    /// server that cannot be reached or stays silent fails the check.
+    fn status_check(&self) -> Result<(), IpcError> {
+        let wait = self.timeouts.status_wait;
+        let unanswered = |_| IpcError::Unresponsive(wait);
+        let mut probe = connect_within(&self.path, wait).map_err(unanswered)?;
+        set_deadlines(&probe, wait)?;
+        match client_handshake(&mut probe, &self.hello) {
+            Err(e @ IpcError::Timeout) => Err(unanswered(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Reads one reply, checking on the server while it is silent.
+#[cfg(unix)]
+struct AwaitedReply<'a> {
+    conn: &'a mut UnixConnection,
+    deadline: std::time::Instant,
+    /// Why the wait was given up, when it was.
+    gave_up: Option<IpcError>,
+}
+
+#[cfg(unix)]
+impl Read for AwaitedReply<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind::{InvalidInput, TimedOut, WouldBlock};
+        loop {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                self.gave_up = Some(IpcError::RequestLimit(self.conn.timeouts.request));
+                return Err(std::io::Error::other("request limit reached"));
+            }
+            let slice = left.min(self.conn.timeouts.status_interval);
+            match self.conn.stream.set_read_timeout(Some(slice)) {
+                Err(e) if e.kind() != InvalidInput => return Err(e),
+                _ => {}
+            }
+            match self.conn.stream.read(buf) {
+                Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => {
+                    if std::time::Instant::now() < self.deadline {
+                        if let Err(e) = self.conn.status_check() {
+                            self.gave_up = Some(e);
+                            return Err(std::io::Error::other("status check failed"));
+                        }
+                    }
+                }
+                read => return read,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl SharedIndexConnection for UnixConnection {
+    fn call(&mut self, request: &Value) -> Result<Value, IpcError> {
+        let body = serde_json::to_vec(request).map_err(|e| IpcError::Protocol(e.to_string()))?;
+        let limit = self.timeouts.request;
+        write_frame(&mut self.stream, &body).map_err(|e| match e {
+            IpcError::Timeout => IpcError::RequestLimit(limit),
+            e => e,
+        })?;
+        let mut reply = AwaitedReply {
+            deadline: std::time::Instant::now() + limit,
+            conn: self,
+            gave_up: None,
+        };
+        let frame = read_frame(&mut reply);
+        let frame = match reply.gave_up {
+            Some(why) => return Err(why),
+            None => frame?,
+        };
+        serde_json::from_slice(&frame).map_err(|e| IpcError::Protocol(e.to_string()))
+    }
+}
+
 #[cfg(unix)]
 impl SharedIndexTransport for UnixTransport {
     fn connect(
@@ -389,25 +536,16 @@ impl SharedIndexTransport for UnixTransport {
         hello: &Handshake,
         timeouts: &Timeouts,
     ) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
-        use std::os::unix::net::UnixStream;
-        // `connect` on a full accept backlog blocks with no timeout API, so it runs on a helper
-        // thread the caller abandons on expiry.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let path = self.path.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(UnixStream::connect(path));
-        });
-        let mut stream = match rx.recv_timeout(timeouts.connect) {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(IpcError::Io(e)),
-            Err(_) => return Err(IpcError::Timeout),
-        };
-        stream.set_read_timeout(Some(timeouts.handshake))?;
-        stream.set_write_timeout(Some(timeouts.handshake))?;
+        let mut stream = connect_within(&self.path, timeouts.connect)?;
+        set_deadlines(&stream, timeouts.handshake)?;
         client_handshake(&mut stream, hello)?;
-        stream.set_read_timeout(Some(timeouts.request))?;
-        stream.set_write_timeout(Some(timeouts.request))?;
-        Ok(Box::new(StreamConnection::new(stream)))
+        set_deadlines(&stream, timeouts.request)?;
+        Ok(Box::new(UnixConnection {
+            stream,
+            path: self.path.clone(),
+            hello: hello.clone(),
+            timeouts: *timeouts,
+        }))
     }
 }
 
@@ -577,13 +715,18 @@ mod tests {
         let expected = hello();
         let srv = std::thread::spawn(move || {
             server_handshake(&mut s, &hello(), Ok(())).unwrap();
-            serve_requests(&mut s, &mut |req| serde_json::json!({"echo": req})).unwrap();
+            serve_requests(
+                &mut s,
+                MAX_FRAME_BYTES,
+                &mut |req| serde_json::json!({"echo": req}),
+            )
+            .unwrap();
         });
         client_handshake(&mut c, &expected).unwrap();
-        let mut conn = StreamConnection::new(c);
-        let reply = conn.call(&serde_json::json!({"id": 1})).unwrap();
+        write_frame(&mut c, br#"{"id":1}"#).unwrap();
+        let reply: Value = serde_json::from_slice(&read_frame(&mut c).unwrap()).unwrap();
         assert_eq!(reply, serde_json::json!({"echo": {"id": 1}}));
-        drop(conn);
+        drop(c);
         srv.join().unwrap();
     }
 

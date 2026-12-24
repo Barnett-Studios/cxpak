@@ -339,7 +339,7 @@ fn server_outlives_the_session_that_spawned_it() {
 }
 
 #[test]
-fn killing_the_server_mid_session_falls_back_without_hanging() {
+fn killing_the_server_mid_session_is_an_error_and_the_next_call_uses_a_new_one() {
     let sb = Sandbox::new();
     let mut s = Session::start(sb.command("on"), &sb);
     let before = Session::text_of(&s.ready_response());
@@ -352,12 +352,23 @@ fn killing_the_server_mid_session_falls_back_without_hanging() {
     let start = Instant::now();
     let first_after = s.call_node();
     assert!(start.elapsed() < Duration::from_secs(60), "client hung");
-    assert_eq!(
-        first_after["result"]["structuredContent"]["status"],
-        "indexing"
-    );
+    assert_error(&first_after, "closed the connection");
+    let next = s.call_node();
+    assert!(next["result"]["isError"].is_null(), "{next}");
     assert_eq!(Session::text_of(&s.ready_response()), before);
-    assert!(s.stderr().contains("indexing in-process"), "{}", s.stderr());
+    assert_eq!(sb.servers_started(), 2, "log:\n{}", sb.log_text());
+    assert_no_local_index(&s);
+}
+
+fn assert_error(response: &Value, part: &str) {
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let text = Session::text_of(response);
+    assert!(text.contains(part), "{text}");
+}
+
+/// The session never started an index of its own.
+fn assert_no_local_index(s: &Session) {
+    assert!(!s.stderr().contains("in-process"), "{}", s.stderr());
 }
 
 /// A listener at the path the client will probe, standing in for a misbehaving server.
@@ -392,9 +403,8 @@ fn rejecting_server_means_fallback_with_correct_output() {
 }
 
 #[test]
-fn hung_server_times_out_and_falls_back() {
+fn hung_server_reaches_the_request_limit_without_a_local_index() {
     let sb = Sandbox::new();
-    let expected = baseline(&sb);
     fake_server(&sb, |stream| {
         let _ = read_frame(stream);
         let _ = write_frame(stream, br#"{"ok":true}"#);
@@ -407,8 +417,8 @@ fn hung_server_times_out_and_falls_back() {
     let start = Instant::now();
     let first = s.call_node();
     assert!(start.elapsed() < Duration::from_secs(60), "client hung");
-    assert_eq!(first["result"]["structuredContent"]["status"], "indexing");
-    assert_eq!(Session::text_of(&s.ready_response()), expected);
+    assert_error(&first, "CXPAK_INDEX_SERVER_REQ_TIMEOUT_SECS");
+    assert_no_local_index(&s);
 }
 
 #[test]

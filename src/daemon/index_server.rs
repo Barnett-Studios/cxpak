@@ -1,14 +1,14 @@
 //! Shared per-repo index server: discovery, spawn, and the server loop (ADR-0214).
 //!
 //! The server is `cxpak serve --mcp <repo>` re-exec'd under internal env vars (no new CLI
-//! surface). One server exists per (canonical repo root, version, build id); a client that cannot
-//! reach it falls back to its own in-process index.
+//! surface). One server exists per (canonical repo root, version, build id); a session that cannot
+//! reach it at the start falls back to its own in-process index.
 
 #[cfg(unix)]
 use super::ipc::{
     build_id, serve_requests, server_handshake, Handshake, SharedIndexTransport, UnixTransport,
 };
-use super::ipc::{short_hash, IpcError, SharedIndexConnection, Timeouts};
+use super::ipc::{short_hash, IpcError, SharedIndexConnection, Timeouts, MAX_FRAME_BYTES};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -212,6 +212,25 @@ fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
+/// The limit for one forwarded request, and a warning when `value` is not a usable one.
+fn request_limit(value: Option<std::ffi::OsString>) -> (Duration, Option<String>) {
+    let default = Timeouts::default().request;
+    let Some(value) = value else {
+        return (default, None);
+    };
+    match value.to_str().and_then(|v| v.parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => (Duration::from_secs(secs), None),
+        _ => (
+            default,
+            Some(format!(
+                "cxpak: {ENV_REQUEST_TIMEOUT_SECS} must be a whole number of seconds above 0, \
+                 not {value:?}; using {}",
+                default.as_secs()
+            )),
+        ),
+    }
+}
+
 /// Everything a client needs to find or start a server.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -233,13 +252,11 @@ impl ClientConfig {
         let base = run_base(&|k| std::env::var_os(k))
             .ok_or_else(|| IpcError::Unavailable("no run directory base".into()))?;
         let mut timeouts = Timeouts::default();
-        if let Some(secs) = std::env::var(ENV_REQUEST_TIMEOUT_SECS)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-        {
-            timeouts.request = Duration::from_secs(secs);
+        let (limit, warning) = request_limit(std::env::var_os(ENV_REQUEST_TIMEOUT_SECS));
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
         }
+        timeouts.request = limit;
         let secs = |name: &str, default: u64| {
             std::env::var(name)
                 .ok()
@@ -349,44 +366,34 @@ pub fn ensure_server(
     }
 }
 
-/// Connection to the shared server for a new MCP session, or `None` to stay in-process (opt-out,
-/// unsupported platform, or any failure). One retry covers a server that exited between probe and
-/// accept.
-pub fn connect_for_session(repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
+/// Connection to the shared server for an MCP session. One retry covers a server that exited
+/// between probe and accept.
+pub fn connect_for_session(repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
     if !enabled_with(|k| std::env::var(k).ok()) {
-        return None;
+        return Err(IpcError::Unavailable(format!("{ENV_SWITCH} is off")));
     }
     connect_for_session_enabled(repo)
 }
 
 #[cfg(unix)]
-fn connect_for_session_enabled(repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
-    let cfg = match ClientConfig::from_env() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("cxpak: shared index server unavailable ({e}); indexing in-process");
-            return None;
+fn connect_for_session_enabled(repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
+    let cfg = ClientConfig::from_env()?;
+    let connected = ensure_server(repo, &cfg).or_else(|e| {
+        if e.is_disconnect() {
+            ensure_server(repo, &cfg)
+        } else {
+            Err(e)
         }
-    };
-    for attempt in 0..2 {
-        match ensure_server(repo, &cfg) {
-            Ok(conn) => {
-                eprintln!("cxpak: attached to the shared index server");
-                return Some(conn);
-            }
-            Err(e) if attempt == 0 && e.is_disconnect() => {}
-            Err(e) => {
-                eprintln!("cxpak: shared index server unavailable ({e}); indexing in-process");
-                return None;
-            }
-        }
-    }
-    None
+    })?;
+    eprintln!("cxpak: attached to the shared index server");
+    Ok(connected)
 }
 
 #[cfg(not(unix))]
-fn connect_for_session_enabled(_repo: &Path) -> Option<Box<dyn SharedIndexConnection>> {
-    None
+fn connect_for_session_enabled(_repo: &Path) -> Result<Box<dyn SharedIndexConnection>, IpcError> {
+    Err(IpcError::Unavailable(
+        "no shared index transport on this platform".into(),
+    ))
 }
 
 /// The server role requested through the internal env vars, if any.
@@ -413,6 +420,8 @@ pub fn server_role_from_env() -> Option<ServerRole> {
 pub struct ServerConfig {
     pub idle: Duration,
     pub max_clients: usize,
+    /// Largest reply the server sends; a larger one is answered with an error.
+    pub max_reply: u64,
     pub failed_grace: Duration,
     pub poll: Duration,
 }
@@ -422,6 +431,7 @@ impl ServerConfig {
         Self {
             idle,
             max_clients: 64,
+            max_reply: MAX_FRAME_BYTES,
             failed_grace: Duration::from_secs(2),
             poll: Duration::from_millis(20),
         }
@@ -530,6 +540,7 @@ pub fn run_index_server(
         let readiness = Arc::clone(&readiness);
         let root = root.clone();
         let mut stream = stream;
+        let max_reply = cfg.max_reply;
         let spawned = std::thread::Builder::new()
             .name("cxpak-index-conn".into())
             .spawn(move || {
@@ -550,7 +561,7 @@ pub fn run_index_server(
                     return;
                 }
                 let snapshot: SharedSnapshot = Arc::new(RwLock::new(None));
-                let result = serve_requests(&mut stream, &mut |request| {
+                let result = serve_requests(&mut stream, max_reply, &mut |request| {
                     dispatch_tools_call(request, &readiness, &root, &snapshot)
                 });
                 if let Err(e) = result {
@@ -646,6 +657,23 @@ mod tests {
 
     fn get_none(_: &str) -> Option<std::ffi::OsString> {
         None
+    }
+
+    #[test]
+    fn request_limit_defaults_to_thirty_minutes_and_warns_on_a_bad_value() {
+        let thirty_minutes = Duration::from_secs(1800);
+        assert_eq!(request_limit(None), (thirty_minutes, None));
+        assert_eq!(
+            request_limit(Some("90".into())),
+            (Duration::from_secs(90), None)
+        );
+        for bad in ["0", "-1", "", "30m", "1.5"] {
+            let (limit, warning) = request_limit(Some(bad.into()));
+            assert_eq!(limit, thirty_minutes, "{bad:?}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {bad:?}"));
+            assert!(warning.contains(ENV_REQUEST_TIMEOUT_SECS), "{warning}");
+            assert!(warning.contains("1800"), "{warning}");
+        }
     }
 
     #[test]

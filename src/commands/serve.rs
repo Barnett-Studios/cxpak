@@ -1350,9 +1350,20 @@ async fn v1_call_graph_handler(
             t_match && f_match
         })
         .collect();
-    Ok(axum::Json(
-        serde_json::json!({"edges": filtered, "total": cg.edges.len()}),
-    ))
+    let kept = crate::util::items_within_cap(&filtered).map_err(|_| {
+        v1_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "serialization failed",
+        )
+    })?;
+    let mut reply = serde_json::json!({"edges": &filtered[..kept], "total": cg.edges.len()});
+    if kept < filtered.len() {
+        reply["truncated"] = true.into();
+        reply["omitted"] = (filtered.len() - kept).into();
+        reply["hint"] = "narrow with `target` or `focus`".into();
+    }
+    Ok(axum::Json(reply))
 }
 
 async fn v1_dead_code_handler(
@@ -2283,6 +2294,45 @@ async fn risks_handler(
 
 // --- v1.3.0 MCP endpoints: call_graph, dead_code, architecture ---
 
+/// The call graph reply of MCP and `/call_graph`, each list cut at the list cap.
+#[derive(serde::Serialize)]
+struct CallGraphReply<'a> {
+    edges: &'a [&'a crate::intelligence::call_graph::CallEdge],
+    total_edges: usize,
+    unresolved: &'a [crate::intelligence::call_graph::UnresolvedCall],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unresolved_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+impl<'a> CallGraphReply<'a> {
+    fn new(
+        edges: &'a [&'a crate::intelligence::call_graph::CallEdge],
+        total_edges: usize,
+        unresolved: &'a [crate::intelligence::call_graph::UnresolvedCall],
+    ) -> serde_json::Result<Self> {
+        let kept = crate::util::items_within_cap(edges)?;
+        let kept_unresolved = crate::util::items_within_cap(unresolved)?;
+        let omitted = Some(edges.len() - kept).filter(|n| *n > 0);
+        let unresolved_omitted = Some(unresolved.len() - kept_unresolved).filter(|n| *n > 0);
+        let cut = omitted.is_some() || unresolved_omitted.is_some();
+        Ok(Self {
+            edges: &edges[..kept],
+            total_edges,
+            unresolved: &unresolved[..kept_unresolved],
+            truncated: cut.then_some(true),
+            omitted,
+            unresolved_omitted,
+            hint: cut.then_some(crate::util::CALL_GRAPH_HINT),
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct CallGraphParams {
     target: Option<String>,
@@ -2357,11 +2407,10 @@ async fn call_graph_handler(
             filtered_edges
         };
 
-    Ok(Json(json!({
-        "edges": edges,
-        "unresolved": cg.unresolved,
-        "total_edges": cg.edges.len(),
-    })))
+    CallGraphReply::new(&edges, cg.edges.len(), &cg.unresolved)
+        .and_then(serde_json::to_value)
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[derive(Deserialize)]
@@ -2617,9 +2666,13 @@ pub fn run_mcp(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 /// One MCP session whose index lives in a shared per-repo server when one is reachable. The
 /// server is looked up lazily on the first `tools/call`, so `initialize` and `tools/list` stay
-/// instant. Any transport failure starts today's in-process build and stays there.
+/// instant. A server that cannot be started or reached then means an in-process build; after
+/// that, a failed call is an error.
 fn run_mcp_shared(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = SharedSession::new(path);
+    let mut session = SharedSession::new(
+        path,
+        Box::new(crate::daemon::index_server::connect_for_session),
+    );
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let result = mcp_stdio_loop_backend(stdin.lock(), &mut stdout.lock(), &mut |request| {
@@ -2641,21 +2694,34 @@ struct LocalIndex {
 enum SessionBackend {
     /// Not yet looked up; the first `tools/call` resolves it.
     Unresolved,
-    Remote(Box<dyn crate::daemon::ipc::SharedIndexConnection>),
+    /// Attached to the shared server; `None` after a failed call, until the next one reconnects.
+    /// An attached session never builds an index of its own.
+    Remote(Option<Box<dyn crate::daemon::ipc::SharedIndexConnection>>),
     Local(LocalIndex),
 }
+
+type Connector = Box<
+    dyn FnMut(
+        &Path,
+    ) -> Result<
+        Box<dyn crate::daemon::ipc::SharedIndexConnection>,
+        crate::daemon::ipc::IpcError,
+    >,
+>;
 
 struct SharedSession {
     path: PathBuf,
     backend: SessionBackend,
+    connect: Connector,
 }
 
 impl SharedSession {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, connect: Connector) -> Self {
         // The server indexes the canonical root; the fallback must see the same path.
         Self {
             path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
             backend: SessionBackend::Unresolved,
+            connect,
         }
     }
 
@@ -2679,23 +2745,42 @@ impl SharedSession {
 
     fn tools_call(&mut self, request: &Value) -> Value {
         if matches!(self.backend, SessionBackend::Unresolved) {
-            match crate::daemon::index_server::connect_for_session(&self.path) {
-                Some(conn) => self.backend = SessionBackend::Remote(conn),
-                None => {
+            match (self.connect)(&self.path) {
+                Ok(conn) => self.backend = SessionBackend::Remote(Some(conn)),
+                Err(e) => {
+                    eprintln!("cxpak: shared index server unavailable ({e}); indexing in-process");
                     self.start_local();
                     return indexing_status_for(request);
                 }
             }
         }
         match &mut self.backend {
-            SessionBackend::Remote(conn) => match conn.call(request) {
-                Ok(response) => response,
-                Err(e) => {
-                    eprintln!("cxpak: shared index server failed ({e}); indexing in-process");
-                    self.start_local();
-                    indexing_status_for(request)
+            SessionBackend::Remote(attached) => {
+                let conn = match attached.take() {
+                    Some(conn) => Ok(conn),
+                    None => (self.connect)(&self.path),
+                };
+                match conn {
+                    Ok(mut conn) => match conn.call(request) {
+                        Ok(response) => {
+                            *attached = Some(conn);
+                            response
+                        }
+                        Err(e) if e.is_disconnect() => shared_server_error(
+                            request,
+                            "the shared index server closed the connection",
+                        ),
+                        Err(e) => shared_server_error(
+                            request,
+                            &format!("the shared index server failed: {e}"),
+                        ),
+                    },
+                    Err(e) => shared_server_error(
+                        request,
+                        &format!("the shared index server cannot be reached: {e}"),
+                    ),
                 }
-            },
+            }
             SessionBackend::Local(local) => {
                 dispatch_tools_call(request, &local.readiness, &self.path, &local.snapshot)
             }
@@ -2710,6 +2795,16 @@ impl SharedSession {
             let _ = local.build.join();
         }
     }
+}
+
+/// The answer to a call the shared server did not serve.
+fn shared_server_error(request: &Value, what: &str) -> Value {
+    let text = format!(
+        "cxpak: {what}. This session does not build its own index. {}",
+        crate::daemon::ipc::NARROW_HINT
+    );
+    eprintln!("{text}");
+    mcp_tool_error(request.get("id").cloned(), &text)
 }
 
 /// The 3.5.1 session: a private in-process index and watcher, no shared server.
@@ -2806,6 +2901,12 @@ fn classify_reported_outcome(path: &Path, outcome: ReportedBuildOutcome) -> Inde
     }
 }
 
+// Counts the MCP index builds started by this thread.
+#[cfg(test)]
+thread_local! {
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Spawn the background base-index build for the MCP server (Task R0).
 ///
 /// Runs [`build_index`] off the handshake path and publishes the outcome into
@@ -2824,6 +2925,8 @@ pub fn spawn_mcp_index_build(
     path: &Path,
     readiness: SharedReadiness,
 ) -> std::thread::JoinHandle<()> {
+    #[cfg(test)]
+    INDEX_BUILDS.with(|c| c.set(c.get() + 1));
     let path = path.to_path_buf();
     std::thread::spawn(move || {
         let mut pending_store = None;
@@ -4794,21 +4897,12 @@ fn dispatch_capability_op(
                 .collect();
 
             // Serialized from borrows: a `Value` of every edge costs several times the text.
-            #[derive(serde::Serialize)]
-            struct CallGraphResult<'a> {
-                edges: Vec<&'a crate::intelligence::call_graph::CallEdge>,
-                total_edges: usize,
-                unresolved: &'a [crate::intelligence::call_graph::UnresolvedCall],
+            match CallGraphReply::new(&filtered, cg.edges.len(), &cg.unresolved)
+                .and_then(|reply| serde_json::to_string_pretty(&reply))
+            {
+                Ok(text) => mcp_tool_result(id, &text),
+                Err(e) => mcp_tool_error(id, &format!("Error: serialization failed: {e}")),
             }
-            let result = CallGraphResult {
-                edges: filtered,
-                total_edges: cg.edges.len(),
-                unresolved: &cg.unresolved,
-            };
-            mcp_tool_result(
-                id,
-                &serde_json::to_string_pretty(&result).unwrap_or_default(),
-            )
         }
         "dead_code" => {
             let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(50) as usize;
@@ -5264,7 +5358,7 @@ fn mcp_tool_result(id: Option<Value>, text: &str) -> Value {
 /// for protocol-level failures) so the client/LLM can distinguish a failed call
 /// from a valid textual answer. Used for parameter-validation and capability
 /// errors surfaced through `tools/call`.
-fn mcp_tool_error(id: Option<Value>, text: &str) -> Value {
+pub(crate) fn mcp_tool_error(id: Option<Value>, text: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -5427,13 +5521,16 @@ mod tests {
     use crate::budget::counter::TokenCounter;
 
     #[cfg(unix)]
+    use crate::daemon::ipc::IpcError;
+
+    #[cfg(unix)]
     #[test]
     fn shared_session_root_is_canonical_like_the_servers() {
         let real = tempfile::tempdir().unwrap();
         let link_dir = tempfile::tempdir().unwrap();
         let link = link_dir.path().join("repo-link");
         std::os::unix::fs::symlink(real.path(), &link).unwrap();
-        let session = SharedSession::new(&link);
+        let session = SharedSession::new(&link, Box::new(|_| Err(IpcError::Closed)));
         assert_eq!(session.path, real.path().canonicalize().unwrap());
     }
 
@@ -7775,6 +7872,99 @@ mod tests {
             main_rs.is_some(),
             "src/main.rs should appear as a direct dependent of src/lib.rs"
         );
+    }
+
+    // --- call_graph response cap ---
+
+    fn make_wide_call_graph_index() -> CodebaseIndex {
+        use crate::intelligence::call_graph::{CallConfidence, CallEdge, UnresolvedCall};
+        let mut index = make_test_index();
+        index.call_graph.edges = (0..4000)
+            .map(|n| CallEdge {
+                caller_file: "src/main.rs".into(),
+                caller_symbol: format!("caller_{n}"),
+                callee_file: "src/lib.rs".into(),
+                callee_symbol: format!("callee_{n}"),
+                confidence: CallConfidence::Exact,
+                resolution_note: None,
+            })
+            .collect();
+        index.call_graph.unresolved = (0..4000)
+            .map(|n| UnresolvedCall {
+                caller_file: "src/main.rs".into(),
+                caller_symbol: format!("caller_{n}"),
+                callee_name: format!("unknown_{n}"),
+            })
+            .collect();
+        index
+    }
+
+    /// `key` is cut at the list cap and `omitted_key` accounts for every entry left out.
+    fn assert_cut(body: &Value, key: &str, omitted_key: &str) {
+        let kept = body[key].as_array().expect("a list");
+        assert!(!kept.is_empty() && kept.len() < 4000, "{}", kept.len());
+        assert!(serde_json::to_vec(&body[key]).unwrap().len() <= 128 * 1024 + 2);
+        assert_eq!(body[omitted_key], 4000 - kept.len());
+        assert_eq!(body["truncated"], true);
+        let hint = body["hint"].as_str().expect("how to narrow");
+        assert!(hint.starts_with("narrow with `target`"), "{hint}");
+    }
+
+    #[test]
+    fn mcp_call_graph_above_the_limit_is_cut_and_says_so() {
+        let index = make_wide_call_graph_index();
+        let response = handle_tool_call(
+            Some(json!(1)),
+            "cxpak_graph",
+            &json!({"op": "call_graph"}),
+            &index,
+            Path::new("/tmp"),
+            &make_shared_snapshot(),
+        );
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).expect("valid JSON");
+        assert_cut(&body, "edges", "omitted");
+        assert_cut(&body, "unresolved", "unresolved_omitted");
+        assert_eq!(body["total_edges"], 4000);
+    }
+
+    fn post_call_graph(uri: &str) -> Value {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let shared: SharedIndex = Arc::new(RwLock::new(Arc::new(make_wide_call_graph_index())));
+            let app = build_router(shared, Arc::new(std::path::PathBuf::from("/tmp")), None);
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 23)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).expect("valid JSON")
+        })
+    }
+
+    #[test]
+    fn http_call_graph_above_the_limit_is_cut_and_says_so() {
+        let body = post_call_graph("/call_graph");
+        assert_cut(&body, "edges", "omitted");
+        assert_cut(&body, "unresolved", "unresolved_omitted");
+        assert_eq!(body["total_edges"], 4000);
+    }
+
+    #[test]
+    fn v1_call_graph_above_the_limit_is_cut_and_says_so() {
+        let body = post_call_graph("/v1/call_graph");
+        assert_cut(&body, "edges", "omitted");
+        assert_eq!(body["total"], 4000);
     }
 
     // --- blast_radius HTTP endpoint ---
@@ -11851,6 +12041,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "shared_session_tests.rs"]
+mod shared_session_tests;
 
 #[cfg(test)]
 #[path = "warm_start_tests.rs"]

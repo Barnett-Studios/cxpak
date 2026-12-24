@@ -160,7 +160,7 @@ fn call_graph_response_peak_is_bounded() {
     let index = build_index(dir.path()).unwrap();
     let snapshot: SharedSnapshot = Arc::new(RwLock::new(None));
 
-    assert_bounded("call_graph response", dir.path(), source * 41 / 5, || {
+    assert_bounded("call_graph response", dir.path(), source / 2, || {
         let response = handle_tool_call(
             Some(json!(1)),
             "cxpak_graph",
@@ -170,7 +170,10 @@ fn call_graph_response_peak_is_bounded() {
             &snapshot,
         );
         let frame = serde_json::to_string(&response).unwrap();
-        assert!(frame.len() > source, "every edge is in the response");
+        assert!(
+            frame.contains("omitted") && frame.len() < 4 * cxpak::util::MAX_LIST_BYTES,
+            "the edge list is cut at the list cap"
+        );
         frame
     });
 }

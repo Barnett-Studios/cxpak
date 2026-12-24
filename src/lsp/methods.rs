@@ -437,8 +437,7 @@ pub fn method_is_read_only(method: &str) -> bool {
     READ_ONLY_METHODS.contains(&method)
 }
 
-/// Largest serialized size, in bytes, of the items in one list response.
-pub const MAX_LIST_BYTES: usize = 128 * 1024;
+pub use crate::util::MAX_LIST_BYTES;
 
 /// `{key: items, "total": total}`, cut at [`MAX_LIST_BYTES`]. A cut response
 /// also carries `truncated`, `omitted` and `hint`.
@@ -448,20 +447,13 @@ fn capped_response<T: serde::Serialize>(
     total: usize,
     hint: &str,
 ) -> Result<Option<serde_json::Value>, LspMethodError> {
-    let mut kept = Vec::new();
-    let mut bytes = 0;
-    for item in items {
-        let value = serde_json::to_value(item)
-            .map_err(|e| LspMethodError::Internal(format!("serialization failed: {e}")))?;
-        bytes += value.to_string().len() + 1;
-        if bytes > MAX_LIST_BYTES {
-            break;
-        }
-        kept.push(value);
-    }
-    let omitted = items.len() - kept.len();
+    let failed =
+        |e: serde_json::Error| LspMethodError::Internal(format!("serialization failed: {e}"));
+    let fit = crate::util::items_within_cap(items).map_err(failed)?;
+    let kept = serde_json::to_value(&items[..fit]).map_err(failed)?;
+    let omitted = items.len() - fit;
     let mut response = serde_json::json!({"total": total});
-    response[key] = kept.into();
+    response[key] = kept;
     if omitted > 0 {
         response["truncated"] = true.into();
         response["omitted"] = omitted.into();
@@ -841,12 +833,7 @@ pub fn handle_custom_method(
             if let Some(ws) = workspace {
                 edges.retain(|e| e.caller_file.starts_with(ws) && e.callee_file.starts_with(ws));
             }
-            capped_response(
-                "edges",
-                &edges,
-                edges.len(),
-                "narrow with `target`, `depth`, `focus` or `workspace`",
-            )
+            capped_response("edges", &edges, edges.len(), crate::util::CALL_GRAPH_HINT)
         }
         // Deterministic graph-query (cxpak 3.0.0 Task B1; `nodes` added by
         // ADR-0202). `params` is

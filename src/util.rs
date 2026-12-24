@@ -1,5 +1,23 @@
 use std::path::Path;
 
+/// Largest serialized size, in bytes, of the items in one list response.
+pub const MAX_LIST_BYTES: usize = 128 * 1024;
+
+/// How to narrow a cut call graph.
+pub const CALL_GRAPH_HINT: &str = "narrow with `target`, `depth`, `focus` or `workspace`";
+
+/// How many leading `items` serialize into [`MAX_LIST_BYTES`].
+pub fn items_within_cap<T: serde::Serialize>(items: &[T]) -> serde_json::Result<usize> {
+    let mut bytes = 0;
+    for (kept, item) in items.iter().enumerate() {
+        bytes += serde_json::to_vec(item)?.len() + 1;
+        if bytes > MAX_LIST_BYTES {
+            return Ok(kept);
+        }
+    }
+    Ok(items.len())
+}
+
 /// Replace dangerous bidi control characters (and other invisible
 /// formatting controls) with a visible `<U+XXXX>` escape so downstream
 /// renderers (HTML, terminal, IDE diagnostics) cannot be tricked into
