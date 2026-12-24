@@ -37,7 +37,7 @@ Minimal change in `src/commands/serve.rs` (and `src/index/mod.rs` crate-private 
 `cargo public-api`/semver diff shows no change for `cache`, `core_graph`, `index`.
 
 ## T4 — Measurement protocol
-- `git clone /Users/lb/Projects/barnett/scriptorium /tmp/frz/scriptorium` (if absent); prime a warm cache.
+- `git clone <repo> /tmp/frz/scriptorium` (if absent); prime a warm cache.
 - Binaries: released `/opt/homebrew/bin/cxpak` (3.5.1), the worktree release build, 3.4.0 if available.
 - `/usr/bin/time -l <bin> serve --mcp /tmp/frz/scriptorium < <(sleep 25)` driven by
   `scripts/mcp-ready.py --lifecycle 20`; record `peak memory footprint` and `maximum resident set size`,
