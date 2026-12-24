@@ -5202,7 +5202,7 @@ fn dispatch_capability_op(
             }
             #[cfg(not(feature = "visual"))]
             {
-                let _ = (visual_type, format, focus, symbol, files_arg);
+                let _ = (visual_type, format, symbol, files_arg);
                 mcp_tool_error(
                     id,
                     "Error: cxpak_insight (op: \"visual\") requires the 'visual' feature flag. Rebuild with: cargo build --features visual",

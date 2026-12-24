@@ -775,3 +775,19 @@ fn catalog_inputs_are_lsp_parameters() {
         }
     }
 }
+
+#[test]
+fn mcp_trace_focus_narrows_symbol_matches() {
+    let dir = repo();
+    let idx = rich_index(dir.path());
+    // Every file of the fixture declares a `helper` symbol.
+    let matches = |focus: Option<&str>| {
+        let mut args = json!({"op": "trace", "target": "helper"});
+        if let Some(focus) = focus {
+            args["focus"] = json!(focus);
+        }
+        mcp_json(&idx, "cxpak_graph", args)["symbol_matches"].clone()
+    };
+    assert_eq!(matches(None), FILES.len());
+    assert_eq!(matches(Some(FILES[3])), 1);
+}
