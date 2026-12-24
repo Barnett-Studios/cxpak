@@ -77,36 +77,61 @@ impl LanguageSupport for HtmlLanguage {
 }
 
 impl HtmlLanguage {
-    /// Recursively extract elements from the HTML tree.
+    /// Extract elements under `node` in source order.
     /// `top_level` indicates whether this node is a direct child of the document root.
+    /// Elements nest without bound, so the walk keeps its own stack.
     fn extract_element(
         node: &tree_sitter::Node,
         source: &[u8],
         symbols: &mut Vec<Symbol>,
         top_level: bool,
     ) {
-        match node.kind() {
-            "element" => {
-                let tag_name = Self::extract_tag_name(node, source);
-                let signature = Self::first_line(node, source);
-                let body = Self::node_text(node, source).to_string();
-                let start_line = node.start_position().row + 1;
-                let end_line = node.end_position().row + 1;
+        let mut stack = vec![(*node, top_level)];
+        while let Some((node, top_level)) = stack.pop() {
+            let node = &node;
+            match node.kind() {
+                "element" => {
+                    let tag_name = Self::extract_tag_name(node, source);
+                    let signature = Self::first_line(node, source);
+                    let body = Self::node_text(node, source).to_string();
+                    let start_line = node.start_position().row + 1;
+                    let end_line = node.end_position().row + 1;
 
-                if Self::is_section_tag(&tag_name) {
+                    if Self::is_section_tag(&tag_name) {
+                        symbols.push(Symbol {
+                            name: tag_name,
+                            kind: SymbolKind::Section,
+                            visibility: Visibility::Public,
+                            signature,
+                            body,
+                            start_line,
+                            end_line,
+                        });
+                    } else if top_level && !tag_name.is_empty() {
+                        symbols.push(Symbol {
+                            name: tag_name,
+                            kind: SymbolKind::Element,
+                            visibility: Visibility::Public,
+                            signature,
+                            body,
+                            start_line,
+                            end_line,
+                        });
+                    }
+
+                    // Descend into children to find nested section tags
+                    Self::push_children(node, false, &mut stack);
+                }
+
+                "script_element" => {
+                    let signature = Self::first_line(node, source);
+                    let body = Self::node_text(node, source).to_string();
+                    let start_line = node.start_position().row + 1;
+                    let end_line = node.end_position().row + 1;
+
                     symbols.push(Symbol {
-                        name: tag_name,
-                        kind: SymbolKind::Section,
-                        visibility: Visibility::Public,
-                        signature,
-                        body,
-                        start_line,
-                        end_line,
-                    });
-                } else if top_level && !tag_name.is_empty() {
-                    symbols.push(Symbol {
-                        name: tag_name,
-                        kind: SymbolKind::Element,
+                        name: "script".to_string(),
+                        kind: SymbolKind::Block,
                         visibility: Visibility::Public,
                         signature,
                         body,
@@ -115,55 +140,41 @@ impl HtmlLanguage {
                     });
                 }
 
-                // Recurse into children to find nested section tags
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    Self::extract_element(&child, source, symbols, false);
+                "style_element" => {
+                    let signature = Self::first_line(node, source);
+                    let body = Self::node_text(node, source).to_string();
+                    let start_line = node.start_position().row + 1;
+                    let end_line = node.end_position().row + 1;
+
+                    symbols.push(Symbol {
+                        name: "style".to_string(),
+                        kind: SymbolKind::Block,
+                        visibility: Visibility::Public,
+                        signature,
+                        body,
+                        start_line,
+                        end_line,
+                    });
                 }
-            }
 
-            "script_element" => {
-                let signature = Self::first_line(node, source);
-                let body = Self::node_text(node, source).to_string();
-                let start_line = node.start_position().row + 1;
-                let end_line = node.end_position().row + 1;
-
-                symbols.push(Symbol {
-                    name: "script".to_string(),
-                    kind: SymbolKind::Block,
-                    visibility: Visibility::Public,
-                    signature,
-                    body,
-                    start_line,
-                    end_line,
-                });
-            }
-
-            "style_element" => {
-                let signature = Self::first_line(node, source);
-                let body = Self::node_text(node, source).to_string();
-                let start_line = node.start_position().row + 1;
-                let end_line = node.end_position().row + 1;
-
-                symbols.push(Symbol {
-                    name: "style".to_string(),
-                    kind: SymbolKind::Block,
-                    visibility: Visibility::Public,
-                    signature,
-                    body,
-                    start_line,
-                    end_line,
-                });
-            }
-
-            _ => {
-                // Recurse into other node types (e.g., document, fragment)
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    Self::extract_element(&child, source, symbols, top_level);
+                _ => {
+                    // Descend into other node types (e.g., document, fragment)
+                    Self::push_children(node, top_level, &mut stack);
                 }
             }
         }
+    }
+
+    /// Queue the children of `node` so they pop in source order.
+    fn push_children<'t>(
+        node: &tree_sitter::Node<'t>,
+        top_level: bool,
+        stack: &mut Vec<(tree_sitter::Node<'t>, bool)>,
+    ) {
+        let first = stack.len();
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor).map(|child| (child, top_level)));
+        stack[first..].reverse();
     }
 }
 
