@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REQUIRED_VERSION="3.8.2"
+REQUIRED_VERSION="3.9.0"
 
 # Homebrew refuses a short name from a tap the user has not trusted; the full
 # name taps the repository and trusts this one formula.
