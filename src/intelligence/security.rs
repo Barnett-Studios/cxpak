@@ -1,5 +1,6 @@
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::Serialize;
+use std::sync::LazyLock;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -96,30 +97,178 @@ fn should_exclude_from_secret_scan(path: &str) -> bool {
 struct SecretSpec {
     name: &'static str,
     pattern: &'static str,
+    /// Whether a match of `pattern` in the scanned content is a finding.
+    accepts: fn(&str, &Captures) -> bool,
 }
 
 const SECRET_PATTERNS: &[SecretSpec] = &[
     SecretSpec {
         name: "aws_access_key",
         pattern: r"AKIA[0-9A-Z]{16}",
+        accepts: |_, _| true,
     },
     SecretSpec {
         name: "github_pat",
         pattern: r"ghp_[a-zA-Z0-9]{36}",
+        accepts: |_, _| true,
     },
+    // An identifier that ends in the keyword: `db_password = "…"`.
     SecretSpec {
         name: "password_assignment",
-        pattern: r#"(?i)(password|secret|api_key|token)\s*[:=]\s*["'][^"']{8,}["']"#,
+        pattern: r#"(?i)(?:password|secret|api_key|token)\s*[:=]\s*["'][^"']{8,}["']"#,
+        accepts: |_, _| true,
+    },
+    // Every other shape: `secret_access_key = "…"`, `apiKey = "…"`, `"password": "…"`.
+    // Here a value holds no whitespace.
+    SecretSpec {
+        name: "password_assignment",
+        pattern: r#"(?i)(?:password|secret|api[_-]?key|token)(?P<tail>[a-z0-9_-]*)(?P<quote>["']?)\s*[:=]\s*["'](?P<value>[^"'\s]{8,})["']"#,
+        accepts: assigns_under_other_shape,
     },
     SecretSpec {
         name: "connection_string",
         pattern: r"://[^:]+:[^@]+@",
+        accepts: |_, _| true,
     },
     SecretSpec {
         name: "slack_token",
         pattern: r"xox[baprs]-[0-9a-zA-Z-]{10,}",
+        accepts: |_, _| true,
+    },
+    // A PEM private key: the header followed by key material, on following lines,
+    // behind `\n` escapes or across concatenated string literals.
+    SecretSpec {
+        name: "private_key",
+        pattern: r#"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\+[rn]?|["'`]\s*[+,.]?\s*["'`]|(?:Proc-Type|DEK-Info|Comment):[^\\\r\n"']*)*[A-Za-z0-9+/=]{12,}"#,
+        accepts: |_, _| true,
     },
 ];
+
+/// Identifier endings the trailing-keyword pattern reports.
+const TRAILING_KEYWORDS: [&str; 4] = ["password", "secret", "api_key", "token"];
+
+const KEYWORDS: [&str; 6] = [
+    "password", "secret", "api_key", "api-key", "apikey", "token",
+];
+
+/// Last words that make an identifier describe a secret rather than hold one.
+#[rustfmt::skip]
+const DESCRIPTOR_WORDS: &[&str] = &[
+    "address", "age", "algorithm", "arn", "at", "attribute", "audience", "bucket", "class",
+    "color", "column", "contract", "count", "date", "description", "dir", "directory", "duration",
+    "element", "encoder", "encoding", "endpoint", "env", "error", "event", "expiration", "expires",
+    "expiry", "field", "file", "flow", "format", "generator", "hasher", "header", "help", "hint",
+    "host", "id", "input", "issuer", "kind", "label", "len", "length", "lifetime", "limit", "link",
+    "location", "manager", "max", "message", "method", "min", "mode", "model", "msg", "name",
+    "namespace", "page", "param", "parameter", "path", "pattern", "placeholder", "policy",
+    "prefix", "prompt", "provider", "question", "ref", "regex", "region", "route", "rule",
+    "scope", "seconds", "selector", "size", "status", "storage", "store", "strategy", "style",
+    "suffix", "template", "text", "time", "timeout", "title", "ttl", "type", "uri", "url",
+    "validator", "var", "variable", "version",
+];
+
+static RE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_.]*\}|<[a-z]+(?:[ _-][a-z]+)*>)$")
+        .expect("RE_PLACEHOLDER")
+});
+
+/// Whole values that stand in for a secret.
+const PLACEHOLDER_VALUES: [&str; 3] = ["changeme", "your_api_key_here", "your_password_here"];
+
+static RE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[A-Za-z]+(?:[_.:][A-Za-z]+)+|[a-z]+(?:[A-Z][a-z]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?:/[a-z_-]+)+/?|[A-Za-z]+\(\d+(?:,\d+)?\))$",
+    )
+    .expect("RE_NAME")
+});
+
+/// A value that is clearly not a secret, taken as a whole: `${NAME}`, `<lowercase words>`,
+/// one of `PLACEHOLDER_VALUES`, or one character repeated.
+fn is_placeholder(value: &str) -> bool {
+    let mut chars = value.chars();
+    let is_mask = chars.next().is_some_and(|first| chars.all(|c| c == first));
+    is_mask || PLACEHOLDER_VALUES.contains(&value) || RE_PLACEHOLDER.is_match(value)
+}
+
+/// Whether a word of `identifier` ends in a secret keyword and its last word does
+/// not turn it into a description of one.
+fn names_a_secret(identifier: &str) -> bool {
+    let lower = identifier.to_ascii_lowercase();
+    let bytes = identifier.as_bytes();
+    // `tokenizer` and `TOKENIZER` do not contain the word `token`.
+    let ends_a_word = |end: usize| match bytes.get(end) {
+        None => true,
+        Some(next) if next.is_ascii_uppercase() => bytes[end - 1].is_ascii_lowercase(),
+        Some(next) => !next.is_ascii_lowercase(),
+    };
+    let has_keyword = KEYWORDS.iter().any(|keyword| {
+        lower
+            .match_indices(keyword)
+            .any(|(at, _)| ends_a_word(at + keyword.len()))
+    });
+    let last = last_word(identifier);
+    let describes = |word: &str| DESCRIPTOR_WORDS.contains(&word);
+    has_keyword && !describes(&last) && !last.strip_suffix('s').is_some_and(describes)
+}
+
+/// The last word of a snake, kebab or camel case identifier, lowercased.
+fn last_word(identifier: &str) -> String {
+    let run = identifier
+        .rsplit(|c: char| !c.is_ascii_alphabetic())
+        .find(|run| !run.is_empty())
+        .unwrap_or_default();
+    let bytes = run.as_bytes();
+    let start = (1..bytes.len())
+        .rev()
+        .find(|&i| {
+            bytes[i].is_ascii_uppercase()
+                && (bytes[i - 1].is_ascii_lowercase()
+                    || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+        })
+        .unwrap_or(0);
+    run[start..].to_ascii_lowercase()
+}
+
+/// Whether the keyword at `at` sits in a mapping key that `quote` closes.
+fn is_quoted_key(content: &str, at: usize, quote: &str) -> bool {
+    content[..at]
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .strip_suffix(quote)
+        .map(|before| before.trim_end_matches([' ', '\t']))
+        .is_some_and(|before| before.is_empty() || before.ends_with(['\n', '{', ',', '-']))
+}
+
+/// Acceptance for the shapes outside the trailing-keyword pattern. These are held
+/// to a stricter standard: the value does not read as a name, and a quoted key's
+/// value does not repeat the key.
+fn assigns_under_other_shape(content: &str, cap: &Captures) -> bool {
+    let (Some(whole), Some(tail)) = (cap.get(0), cap.name("tail")) else {
+        return false;
+    };
+    let identifier = &content[whole.start()..tail.end()];
+    let quote = &cap["quote"];
+    let value = &cap["value"];
+    if quote.is_empty() {
+        let lower = identifier.to_ascii_lowercase();
+        if TRAILING_KEYWORDS.iter().any(|k| lower.ends_with(k)) {
+            return false;
+        }
+    } else if !is_quoted_key(content, whole.start(), quote)
+        || value.eq_ignore_ascii_case(identifier)
+    {
+        return false;
+    }
+    names_a_secret(identifier) && !RE_NAME.is_match(value) && !is_placeholder(value)
+}
+
+#[cfg(test)]
+thread_local!(static LINE_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn count_newlines(text: &str) -> usize {
+    #[cfg(test)]
+    LINE_BYTES_READ.set(LINE_BYTES_READ.get() + text.len());
+    text.matches('\n').count()
+}
 
 pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern> {
     if should_exclude_from_secret_scan(file_path) {
@@ -134,19 +283,23 @@ pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern
             Err(_) => continue,
         };
 
-        for cap in re.find_iter(content) {
-            let line = content[..cap.start()]
-                .chars()
-                .filter(|&c| c == '\n')
-                .count()
-                + 1;
-            let matched = cap.as_str();
+        // Matches arrive in order, so lines are counted once, from each to the next.
+        let (mut line, mut counted) = (1, 0);
+        for cap in re.captures_iter(content) {
+            let Some(found) = cap.get(0) else {
+                continue;
+            };
+            let matched = found.as_str();
             // Skip matches that are clearly regex pattern definitions, not real
             // secret-shaped user data. Examples: the SECRET_PATTERNS array's own
             // entries, regex strings in test fixtures, etc.
-            if crate::intelligence::test_stripping::looks_like_regex_pattern(matched) {
+            if crate::intelligence::test_stripping::looks_like_regex_pattern(matched)
+                || !(spec.accepts)(content, &cap)
+            {
                 continue;
             }
+            line += count_newlines(&content[counted..found.start()]);
+            counted = found.start();
             // Take the first 4 characters by Unicode scalar, not bytes — a
             // multi-byte char (e.g. `…` = 3 bytes) inside the match will
             // panic `&matched[..4]` on a char boundary.
@@ -645,6 +798,418 @@ mod tests {
         assert!(
             secret.snippet.len() < 20,
             "snippet must not expose full secret"
+        );
+    }
+
+    // Declarations and PEM blocks are assembled at run time so that no secret
+    // scanner reads a key-like literal in this file.
+    const FAKE_VALUE: &str = concat!("Zq7Fake", "/Value+0000Xy9");
+    const FAKE_BODY: &str = concat!("QUFRQUZB", "S0VL");
+    const PEM_KINDS: [&str; 5] = ["RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", ""];
+
+    fn assignment(name: &str, value: &str) -> String {
+        format!("{name} = \"{value}\"")
+    }
+
+    fn pem_line(edge: &str, label: &str) -> String {
+        format!("-----{edge} {label}-----")
+    }
+
+    fn pem_block(label: &str, newline: &str) -> String {
+        [
+            pem_line("BEGIN", label),
+            FAKE_BODY.to_string(),
+            pem_line("END", label),
+        ]
+        .join(newline)
+    }
+
+    fn findings(content: &str, pattern_name: &str) -> Vec<SecretPattern> {
+        scan_secret_patterns(content, "src/config.js")
+            .into_iter()
+            .filter(|m| m.pattern_name == pattern_name)
+            .collect()
+    }
+
+    #[test]
+    fn test_secret_keyword_anywhere_in_identifier() {
+        let names = [
+            "password2",
+            "PASSWORD",
+            "secret_access_key",
+            "AWS_SECRET_ACCESS_KEY",
+            "my_secret_thing",
+            "db_password",
+            "api_key_prod",
+        ];
+        let content: String = names
+            .iter()
+            .map(|name| assignment(name, FAKE_VALUE) + "\n")
+            .collect();
+        let mut lines: Vec<usize> = findings(&content, "password_assignment")
+            .iter()
+            .map(|m| m.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, (1..=names.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_secret_identifier_shapes() {
+        let declarations = [
+            assignment("secretAccessKey", FAKE_VALUE),
+            assignment("AWSSecretAccessKey", FAKE_VALUE),
+            assignment("apiKey", FAKE_VALUE),
+            assignment("APIKeyProd", FAKE_VALUE),
+            assignment("clientSecretValue", FAKE_VALUE),
+            assignment("secret_key_base", FAKE_VALUE),
+            assignment("passwordHash", FAKE_VALUE),
+            assignment("password_2", FAKE_VALUE),
+            assignment("tokenizer_secret", FAKE_VALUE),
+            format!("{{\"aws_secret_access_key\": \"{FAKE_VALUE}\"}}"),
+            format!("{{\n  \"name\": \"x\",\n  \"password\": \"{FAKE_VALUE}\"\n}}"),
+            format!("{{\"spring.datasource.password\":\"{FAKE_VALUE}\"}}"),
+            format!("env:\n  - 'client-secret-prod': '{FAKE_VALUE}'"),
+            format!("x-api-key: \"{FAKE_VALUE}\""),
+            // A weak password is still a password.
+            assignment("password2", "supersecretpassword"),
+            assignment("JWT_SECRET_KEY", "super-secret-key"),
+            // Shapes whose value may hold anything that is not a placeholder.
+            assignment("secret_token", "correct horse battery"),
+            assignment("password", "$ecretPassw0rd"),
+            // One capitalised word is a password like any other.
+            r#"{"password": "Correcthorse"}"#.to_string(),
+            r#"{"password": "Contraseña"}"#.to_string(),
+            r#"{"password": "[FILTERED]"}"#.to_string(),
+        ];
+        for content in &declarations {
+            assert_eq!(
+                findings(content, "password_assignment").len(),
+                1,
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_secret_benign_declarations_are_silent() {
+        let described = [
+            "password_field_label",
+            "secret_name",
+            "passwordResetUrl",
+            "token_count",
+            "api_key_header",
+            "secret_key_path",
+            "TOKEN_ENDPOINT",
+            "passwordPlaceholder",
+            "secret_key_id",
+            "token_type",
+            "password_min_length",
+            "secretsDir",
+            "apiKeyEnvVar",
+            "secretARN",
+            "token_labels",
+            "password2_label",
+            "tokenizer",
+            "secretary_email",
+            "passwordless_login",
+            "TOKENIZER_NAME",
+            "TOKEN_ADDRESS",
+            "tokenColor",
+            "password_updated_at",
+            "password_hasher",
+        ];
+        let by_value = [
+            ("TOKEN_KEY", "auth_token"),
+            ("TOKEN_STORAGE_KEY", "accessToken"),
+            ("token_cache_key", "app.auth.token"),
+            ("secret_env_key", "AWS_SECRET_ACCESS_KEY"),
+            ("passwordMismatch", "Passwords do not match"),
+            ("secret_access_key", "${AWS_SECRET_ACCESS_KEY}"),
+            ("secret_access_key", "${{ secrets.AWS_SECRET }}"),
+            ("secret_access_key", ""),
+            ("password", ""),
+        ];
+        let lines = [
+            r#"password = os.environ["DB_PASSWORD"]"#,
+            r#"const apiKey = process.env.API_KEY_PRODUCTION;"#,
+            r#"secret_access_key = env::var("AWS_SECRET_ACCESS_KEY")?;"#,
+            r#"label: isSecret ? "secret" : "not-secret-value""#,
+            r#"url = "grant?token_type=" + kind + "&next=1""#,
+            r#"{"password": "Password"}"#,
+            r#"{"password": "password"}"#,
+            r#"{"password": "VARCHAR(255)"}"#,
+            r#"{"password": "Enter your password"}"#,
+            r#"{"@types/jsonwebtoken-types": "workspace:latest"}"#,
+            r#"{"token": "entity.name.function"}"#,
+            r#"RESET_TOKEN_PAGE_PATH: "/reset-token""#,
+            r#"password_reset_view = "/account/reset""#,
+        ];
+        let declarations = described
+            .iter()
+            .map(|name| assignment(name, FAKE_VALUE))
+            .chain(by_value.iter().map(|(n, v)| assignment(n, v)))
+            .chain(lines.iter().map(|line| line.to_string()));
+        let noisy: Vec<String> = declarations
+            .filter(|content| !findings(content, "password_assignment").is_empty())
+            .collect();
+        assert!(noisy.is_empty(), "benign declarations reported: {noisy:#?}");
+    }
+
+    /// Patterns whose every finding stays reported.
+    const REFERENCE: [(&str, &str); 5] = [
+        ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
+        ("github_pat", r"ghp_[a-zA-Z0-9]{36}"),
+        (
+            "password_assignment",
+            concat!(
+                r#"(?i)(password|secret|api_key|token)"#,
+                r#"\s*[:=]\s*["'][^"']{8,}["']"#
+            ),
+        ),
+        ("connection_string", r"://[^:]+:[^@]+@"),
+        ("slack_token", r"xox[baprs]-[0-9a-zA-Z-]{10,}"),
+    ];
+
+    #[test]
+    fn test_secret_reports_everything_the_reference_patterns_find() {
+        let values = [
+            FAKE_VALUE,
+            "<Zq7Fake9Lm2PqRs>",
+            "<your-api-key>",
+            "$correcthorsebattery",
+            "$ABCDEFGHIJKL",
+            "$DB_PASSWORD",
+            "your_correcthorsebattery",
+            "your_api_key_here",
+            "replace_me_correcthorse",
+            "changeme",
+            "${DB_PASSWORD}",
+            "${{ secrets.DEPLOY }}",
+            "{{ deploy_token }}",
+            "$(cat /run/secrets/db)",
+            "%DB_PASSWORD%",
+            "{access_token}",
+            "[FILTERED]",
+            "********",
+            "xxxxxxxxxxxx",
+            "00000000",
+            "correct horse battery",
+            "auth_token",
+            "Passwords do not match",
+            "/account/reset",
+            "Contraseña",
+        ];
+        let shapes: [fn(&str, &str) -> String; 9] = [
+            |name, value| format!("{name} = \"{value}\""),
+            |name, value| format!("{name}='{value}'"),
+            |name, value| format!("{name}: \"{value}\""),
+            |name, value| format!("export {}=\"{value}\"", name.to_uppercase()),
+            |name, value| format!("{{\"x\": 1, {name}: \"{value}\"}}"),
+            |name, value| format!("cfg[\"x\"]; {name} = \"{value}\";"),
+            |name, value| format!("const db_{name} = \"{value}\";"),
+            |name, value| format!("  - {name}: '{value}'"),
+            |name, value| format!("a=\"b\",{name}:\"{value}\",c=1"),
+        ];
+        let mut table = Vec::new();
+        for value in values {
+            for name in TRAILING_KEYWORDS {
+                table.extend(shapes.iter().map(|shape| shape(name, value)));
+            }
+        }
+        let lines: Vec<String> = table
+            .into_iter()
+            .chain([
+                format!("id = AKIA{}", "Q".repeat(16)),
+                format!("t = ghp_{}", "q".repeat(36)),
+                format!("url = postgres://user:{FAKE_VALUE}@db/app"),
+                format!("hook: xoxb-{}", "1".repeat(12)),
+            ])
+            .collect();
+        let found = scan_secret_patterns(&lines.join("\n"), "src/config.js");
+        for (name, pattern) in REFERENCE {
+            let pattern = Regex::new(pattern).unwrap();
+            let expected: Vec<usize> = (1..=lines.len())
+                .filter(|&line| pattern.is_match(&lines[line - 1]))
+                .collect();
+            assert!(!expected.is_empty(), "{name} matches nothing in the table");
+            let missing: Vec<&String> = expected
+                .iter()
+                .filter(|&&line| {
+                    !found
+                        .iter()
+                        .any(|f| f.pattern_name == name && f.line == line)
+                })
+                .map(|&line| &lines[line - 1])
+                .collect();
+            assert!(missing.is_empty(), "{name} lost: {missing:#?}");
+        }
+    }
+
+    #[test]
+    fn test_secret_placeholders_are_silent_in_other_shapes() {
+        let placeholders = [
+            "${DB_PASSWORD}",
+            "${db.password}",
+            "********",
+            "xxxxxxxxxxxx",
+            "00000000",
+            "<your-api-key>",
+            "<password>",
+            "changeme",
+            "your_api_key_here",
+            "your_password_here",
+        ];
+        let secrets = [
+            "<Zq7Fake9Lm2PqRs>",
+            "<Correcthorse>",
+            "$correcthorsebattery",
+            "$ABCDEFGHIJKL",
+            "your-correcthorsebattery",
+            "your_api_key_here9",
+            "${FAKE}Value9",
+            "**..**..",
+        ];
+        for (value, expected) in placeholders
+            .iter()
+            .map(|value| (value, 0))
+            .chain(secrets.iter().map(|value| (value, 1)))
+        {
+            let content = assignment("password2", value);
+            assert_eq!(
+                findings(&content, "password_assignment").len(),
+                expected,
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_secret_private_key_blocks() {
+        for kind in PEM_KINDS {
+            let label = format!("{kind}PRIVATE KEY");
+            for newline in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\n    "] {
+                let content = format!("const k = \"{}\";", pem_block(&label, newline));
+                let found = findings(&content, "private_key");
+                assert_eq!(found.len(), 1, "{content}");
+                assert_eq!(found[0].line, 1);
+            }
+            let header = pem_line("BEGIN", &label);
+            let concatenated = format!("k = \"{header}\\n\" +\n    \"{FAKE_BODY}\\n\"");
+            assert_eq!(
+                findings(&concatenated, "private_key").len(),
+                1,
+                "{concatenated}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_secret_encrypted_pem_headers() {
+        let content = format!(
+            "{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB8E2B5B2D989271273F\n\n{FAKE_BODY}\n",
+            pem_line("BEGIN", "RSA PRIVATE KEY"),
+        );
+        assert_eq!(findings(&content, "private_key").len(), 1);
+    }
+
+    #[test]
+    fn test_secret_private_key_header_alone_is_silent() {
+        let header = pem_line("BEGIN", "PRIVATE KEY");
+        let footer = pem_line("END", "PRIVATE KEY");
+        let cases = [
+            header.clone(),
+            format!("const PEM_HEADER: &str = \"{header}\";"),
+            format!("const MARKERS = [\"{header}\", \"{footer}\"];"),
+            format!("if line.starts_with(\"{header}\") {{ parse_private_key(line) }}"),
+            format!("pem = \"{header}\\n\" + encodedKeyMaterialBuffer + \"\\n{footer}\""),
+            format!("{header}\n<paste your key here>\n{footer}"),
+        ];
+        for content in &cases {
+            assert!(findings(content, "private_key").is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn test_secret_public_keys_and_certificates_are_silent() {
+        let labels = [
+            "PUBLIC KEY",
+            "RSA PUBLIC KEY",
+            "CERTIFICATE",
+            "CERTIFICATE REQUEST",
+            "PGP PUBLIC KEY BLOCK",
+        ];
+        for label in labels {
+            let content = pem_block(label, "\n");
+            assert!(
+                scan_secret_patterns(&content, "src/trust.js").is_empty(),
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_secret_whole_key_file_is_reported() {
+        let mut index = crate::index::CodebaseIndex::empty();
+        index.files.push(make_indexed_file(
+            "ops/server_rsa",
+            &pem_block("RSA PRIVATE KEY", "\n"),
+            vec![],
+        ));
+        let surface = build_security_surface(&index, DEFAULT_AUTH_PATTERNS, None);
+        assert_eq!(surface.secret_patterns.len(), 1);
+        assert_eq!(surface.secret_patterns[0].pattern_name, "private_key");
+    }
+
+    #[test]
+    fn test_secret_findings_never_carry_key_material() {
+        let content = [
+            assignment("AWS_SECRET_ACCESS_KEY", FAKE_VALUE),
+            assignment("password2", FAKE_VALUE),
+            format!("{{\"api_key_prod\": \"{FAKE_VALUE}\"}}"),
+            assignment("key", &pem_block("PRIVATE KEY", "\\n")),
+            pem_block("OPENSSH PRIVATE KEY", "\n"),
+        ]
+        .join("\n");
+        let found = scan_secret_patterns(&content, "src/config.js");
+        assert_eq!(found.len(), 5, "{found:?}");
+        let serialized = serde_json::to_string(&found).unwrap();
+        for secret in [FAKE_VALUE, FAKE_BODY] {
+            for window in secret.as_bytes().windows(4) {
+                let window = std::str::from_utf8(window).unwrap();
+                assert!(!serialized.contains(window), "{serialized}");
+            }
+        }
+        for finding in &found {
+            let prefix = finding.snippet.strip_suffix("...").unwrap();
+            assert!(prefix.chars().count() <= 4, "{}", finding.snippet);
+        }
+    }
+
+    #[test]
+    fn test_secret_scan_handles_long_lines() {
+        let header = pem_line("BEGIN", "PRIVATE KEY");
+        let content = [
+            "token_".repeat(100_000),
+            "secret: ".repeat(50_000),
+            header + &"\\n".repeat(200_000),
+        ]
+        .concat();
+        assert!(scan_secret_patterns(&content, "src/big.js").is_empty());
+    }
+
+    #[test]
+    fn test_secret_scan_counts_lines_in_one_pass() {
+        let content = (assignment("secret_a", FAKE_VALUE) + ";\n").repeat(1_000);
+        LINE_BYTES_READ.set(0);
+        let found = scan_secret_patterns(&content, "src/big.js");
+        let lines: Vec<usize> = found.iter().map(|finding| finding.line).collect();
+        assert_eq!(lines, (1..=1_000).collect::<Vec<_>>());
+        let read = LINE_BYTES_READ.get();
+        assert!(
+            read > content.len() / 2 && read <= content.len(),
+            "read {read} of {} bytes",
+            content.len()
         );
     }
 

@@ -1,6 +1,7 @@
 use crate::parser::language::{
     Export, Import, LanguageSupport, ParseResult, Symbol, SymbolKind, Visibility,
 };
+use std::rc::Rc;
 use tree_sitter::Language as TsLanguage;
 
 pub struct RustLanguage;
@@ -89,163 +90,152 @@ impl RustLanguage {
         merged
     }
 
-    /// Recursively collect leaf Import entries from a use_declaration or
-    /// use_tree node. `prefix` accumulates the path segments seen so far.
+    /// Collect leaf Import entries from a use_declaration or use-clause node,
+    /// in source order. `prefix` is the path in front of that node. Use lists
+    /// nest without bound, so the walk keeps its own stack.
     fn collect_use_leaves(
         node: &tree_sitter::Node,
         prefix: &str,
         source: &[u8],
         out: &mut Vec<Import>,
     ) {
-        match node.kind() {
-            "use_declaration" => {
-                // Skip "use" keyword and ";" — recurse into the use_tree child.
-                let prev_len = out.len();
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    match child.kind() {
-                        "use_tree" | "scoped_use_list" | "scoped_identifier" | "identifier"
-                        | "use_as_clause" | "use_wildcard" => {
-                            Self::collect_use_leaves(&child, prefix, source, out);
+        let start_len = out.len();
+        let mut stack = vec![(*node, Rc::<str>::from(prefix))];
+        let mut next = Vec::new();
+        while let Some((node, prefix)) = stack.pop() {
+            match node.kind() {
+                "use_declaration" => {
+                    // Skip "use" keyword and ";" — descend into the use clause.
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if Self::is_use_clause(child.kind()) {
+                            next.push((child, prefix.clone()));
                         }
-                        _ => {}
                     }
                 }
-                // Fallback: if no structured children were recognised, parse text directly.
-                if out.len() == prev_len {
-                    let text = Self::node_text(node, source);
-                    let inner = text
-                        .trim_start_matches("use")
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim();
-                    if let Some(imp) = Self::parse_use_text(inner, prefix) {
-                        out.push(imp);
-                    }
-                }
-            }
 
-            "scoped_use_list" => {
-                // grammar: path "::" "{" use_tree,* "}"
-                // Find the path part and then each use_tree inside the braces.
-                let mut path_prefix = prefix.to_string();
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    match child.kind() {
-                        "identifier" | "scoped_identifier" => {
-                            let seg = Self::node_text(&child, source);
-                            path_prefix = if path_prefix.is_empty() {
-                                seg.to_string()
-                            } else {
-                                format!("{path_prefix}::{seg}")
-                            };
-                        }
-                        "use_list" => {
-                            let mut inner = child.walk();
-                            for item in child.children(&mut inner) {
-                                match item.kind() {
-                                    "use_tree" | "scoped_use_list" | "scoped_identifier"
-                                    | "identifier" | "use_as_clause" | "use_wildcard" => {
-                                        Self::collect_use_leaves(&item, &path_prefix, source, out);
+                "scoped_use_list" => {
+                    // grammar: path "::" "{" use_clause,* "}"
+                    // Find the path part and then each clause inside the braces.
+                    let mut path_prefix = prefix.to_string();
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        match child.kind() {
+                            "identifier" | "scoped_identifier" => {
+                                let seg = Self::node_text(&child, source);
+                                path_prefix = if path_prefix.is_empty() {
+                                    seg.to_string()
+                                } else {
+                                    format!("{path_prefix}::{seg}")
+                                };
+                            }
+                            "use_list" => {
+                                let item_prefix = Rc::<str>::from(path_prefix.as_str());
+                                let mut inner = child.walk();
+                                for item in child.children(&mut inner) {
+                                    if Self::is_use_clause(item.kind()) {
+                                        next.push((item, item_prefix.clone()));
                                     }
-                                    _ => {}
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            }
 
-            "use_tree" => {
-                // Delegate to children
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    match child.kind() {
-                        "use_tree" | "scoped_use_list" | "scoped_identifier" | "identifier"
-                        | "use_as_clause" | "use_wildcard" => {
-                            Self::collect_use_leaves(&child, prefix, source, out);
-                        }
-                        _ => {}
-                    }
-                }
-                // If this use_tree has no recognised children fall back to
-                // text-based parsing so simple paths still work.
-                if out.is_empty() || node.child_count() == 0 {
-                    let text = Self::node_text(node, source);
-                    if let Some(imp) = Self::parse_use_text(text, prefix) {
+                "scoped_identifier" => {
+                    // e.g. `std::io` or `collections::HashMap`
+                    let text = Self::node_text(&node, source);
+                    if let Some(imp) = Self::parse_use_text(text, &prefix) {
                         out.push(imp);
                     }
                 }
-            }
 
-            "scoped_identifier" => {
-                // e.g. `std::io` or `collections::HashMap`
-                let text = Self::node_text(node, source);
-                if let Some(imp) = Self::parse_use_text(text, prefix) {
-                    out.push(imp);
-                }
-            }
-
-            "identifier" => {
-                let name = Self::node_text(node, source).to_string();
-                if !name.is_empty() && name != "use" && name != "self" {
-                    out.push(Import {
-                        source: prefix.to_string(),
-                        names: vec![name],
-                    });
-                }
-            }
-
-            "use_wildcard" => {
-                // tree-sitter-rust: use_wildcard = scoped_identifier "::" "*"
-                // The scoped_identifier child holds the module path (e.g. "std::collections").
-                // Combine it with any outer prefix.
-                let mut source_path = prefix.to_string();
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "scoped_identifier" || child.kind() == "identifier" {
-                        let seg = Self::node_text(&child, source);
-                        source_path = if source_path.is_empty() {
-                            seg.to_string()
-                        } else {
-                            format!("{source_path}::{seg}")
-                        };
+                "identifier" => {
+                    let name = Self::node_text(&node, source).to_string();
+                    if !name.is_empty() && name != "use" && name != "self" {
+                        out.push(Import {
+                            source: prefix.to_string(),
+                            names: vec![name],
+                        });
                     }
                 }
-                out.push(Import {
-                    source: source_path,
-                    names: vec!["*".to_string()],
-                });
-            }
 
-            "use_as_clause" => {
-                // e.g. `std::io::Error as IoError` or (when nested) `Error as IoError`
-                let text = Self::node_text(node, source);
-                if let Some(as_idx) = text.find(" as ") {
-                    let before = text[..as_idx].trim();
-                    let alias = text[as_idx + 4..].trim().to_string();
-                    // Derive source from the path up to the last "::" in `before`,
-                    // anchored by `prefix`.
-                    let source_path = if let Some(sep) = before.rfind("::") {
-                        let module = &before[..sep];
-                        if prefix.is_empty() {
-                            module.to_string()
-                        } else {
-                            format!("{prefix}::{module}")
+                "use_wildcard" => {
+                    // tree-sitter-rust: use_wildcard = scoped_identifier "::" "*"
+                    // The scoped_identifier child holds the module path (e.g. "std::collections").
+                    // Combine it with any outer prefix.
+                    let mut source_path = prefix.to_string();
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "scoped_identifier" || child.kind() == "identifier" {
+                            let seg = Self::node_text(&child, source);
+                            source_path = if source_path.is_empty() {
+                                seg.to_string()
+                            } else {
+                                format!("{source_path}::{seg}")
+                            };
                         }
-                    } else {
-                        prefix.to_string()
-                    };
+                    }
                     out.push(Import {
                         source: source_path,
-                        names: vec![alias],
+                        names: vec!["*".to_string()],
                     });
                 }
-            }
 
-            _ => {}
+                "use_as_clause" => {
+                    // e.g. `std::io::Error as IoError` or (when nested) `Error as IoError`
+                    let text = Self::node_text(&node, source);
+                    if let Some(as_idx) = text.find(" as ") {
+                        let before = text[..as_idx].trim();
+                        let alias = text[as_idx + 4..].trim().to_string();
+                        // Derive source from the path up to the last "::" in `before`,
+                        // anchored by `prefix`.
+                        let source_path = if let Some(sep) = before.rfind("::") {
+                            let module = &before[..sep];
+                            if prefix.is_empty() {
+                                module.to_string()
+                            } else {
+                                format!("{prefix}::{module}")
+                            }
+                        } else {
+                            prefix.to_string()
+                        };
+                        out.push(Import {
+                            source: source_path,
+                            names: vec![alias],
+                        });
+                    }
+                }
+
+                _ => {}
+            }
+            stack.extend(next.drain(..).rev());
         }
+
+        // Fallback: if no structured children were recognised, parse text directly.
+        if node.kind() == "use_declaration" && out.len() == start_len {
+            let text = Self::node_text(node, source);
+            let inner = text
+                .trim_start_matches("use")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if let Some(imp) = Self::parse_use_text(inner, prefix) {
+                out.push(imp);
+            }
+        }
+    }
+
+    fn is_use_clause(kind: &str) -> bool {
+        matches!(
+            kind,
+            "scoped_use_list"
+                | "scoped_identifier"
+                | "identifier"
+                | "use_as_clause"
+                | "use_wildcard"
+        )
     }
 
     /// Text-level fallback parser for a single use path segment.
