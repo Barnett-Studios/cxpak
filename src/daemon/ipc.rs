@@ -222,7 +222,13 @@ fn fingerprint_of(get: &dyn Fn(&str) -> Option<String>, api_key_env: Option<&str
 
 /// [`env_fingerprint_with`] plus the variable the repo's embedding config names as its API key.
 pub fn env_fingerprint_for(root: &Path, get: impl Fn(&str) -> Option<String>) -> String {
+    #[cfg(feature = "embeddings")]
     let key_env = crate::embeddings::EmbeddingConfig::from_repo_root(root).api_key_env;
+    #[cfg(not(feature = "embeddings"))]
+    let key_env = {
+        let _ = root;
+        String::new()
+    };
     fingerprint_of(&get, Some(key_env.as_str()).filter(|n| !n.is_empty()))
 }
 
@@ -671,6 +677,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "embeddings")]
     #[test]
     fn handshake_tracks_the_value_of_the_configured_api_key_variable() {
         let var = "CXPAK_TEST_IPC_EMBED_KEY";
