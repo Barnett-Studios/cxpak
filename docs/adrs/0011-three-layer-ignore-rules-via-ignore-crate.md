@@ -63,6 +63,7 @@ differently:
    (`src/scanner/defaults.rs`), judges files only, never directories, ignores case, and
    qualifies a name by its tool's folder where the name alone is ordinary (`.docker/config.json`). Folder
    patterns also match when the scan root lies inside the folder.
+   The security surface names the tracked files this rule skips, by path, without reading them.
    `tests/fixtures/secret_file_names.txt` is the independent measure of its coverage: names taken
    from tool documentation, plus the known gaps and why each stays visible. Accepted costs:
    `*.env` also hides files such as `sample.env` and `versions.env`, `*.tfvars` hides committed

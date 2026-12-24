@@ -391,6 +391,22 @@ Use it for files that belong in the repository but not in the context pack —
 generated output, vendored trees, fixtures — or to skip a single file that a
 grammar parses badly. `.cxpakignore.example` in this repo is a starting point.
 
+Files whose name marks them as credentials (`.env`, `id_rsa`, `deploy_key` and
+others) are never read. The security surface (HTTP, MCP, LSP) names the committed
+ones in `skipped_credential_files`, sorted by path and without a limit:
+
+```json
+"skipped_credential_files": [
+  { "path": "deploy/deploy_key", "reason": "credential_name" }
+]
+```
+
+Only files tracked by git are listed, including tracked files that an ignore rule
+covers and those of checked-out submodules. If the repository cannot be read by
+git, every skipped file is listed. `.cxpakignore`, `--workspace` and `focus` apply.
+A tracked file in a folder that is never scanned, such as `vendor/` or `build/`, is
+listed with git but not without it.
+
 ## Caching
 
 Per-file artifacts (parse result, token count, term frequencies) are cached in `.cxpak/cache/artifacts.json`, each keyed on the SHA-256 of the bytes it was computed from, so a restart re-does work only for files whose content changed (ADR-0210). The derived graph/PageRank/call graph cache is keyed on a fingerprint of the same fresh hashes plus `HEAD`. Each entry also holds the per-function call sites the call graph needs, so a post-commit start does not re-parse unchanged files. On a post-commit `cxpak serve --mcp` start the index becomes ready with the previous snapshot's conventions and co-changes (`conventions_status: StalePending`), mines the current commit's in the background and republishes them as `Fresh` with no action needed (ADR-0212). Both invalidate automatically when tree-sitter grammar versions change, use atomic writes with advisory locking for concurrent processes, and are safe to delete. `cxpak clean .` to reset.

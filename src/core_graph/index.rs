@@ -72,6 +72,15 @@ pub struct CodebaseIndex {
     /// `GET /v1/health` poll redoes O(F) convention/coupling/cycles work.
     #[doc(hidden)]
     pub health_cache: Arc<OnceLock<HealthScore>>,
+    /// `None` for an index that was not built from a directory.
+    pub scan_scope: Option<ScanScope>,
+}
+
+/// The directory an index was scanned from, and the workspace prefix that limited the scan.
+#[derive(Debug, Clone)]
+pub struct ScanScope {
+    pub root: std::path::PathBuf,
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +272,7 @@ impl CodebaseIndex {
             embedding_index: None,
             dead_code_cache: Arc::new(OnceLock::new()),
             health_cache: Arc::new(OnceLock::new()),
+            scan_scope: None,
         }
     }
 
