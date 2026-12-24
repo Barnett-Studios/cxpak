@@ -39,13 +39,16 @@ pub fn token_count(value: &Value) -> Option<usize> {
     }
 }
 
-/// Rejects a request parameter whose value has the wrong type or is outside its
-/// allowed set. `null` counts as absent.
-pub fn validate_params(params: &Value) -> Result<(), String> {
+/// Rejects a parameter named in `declared` whose value has the wrong type or is
+/// outside its allowed set. Other parameters and `null` are ignored.
+pub fn validate_params(params: &Value, declared: &[&str]) -> Result<(), String> {
     let Some(map) = params.as_object() else {
         return Ok(());
     };
-    for (name, value) in map.iter().filter(|(_, v)| !v.is_null()) {
+    for (name, value) in map
+        .iter()
+        .filter(|(name, v)| !v.is_null() && declared.contains(&name.as_str()))
+    {
         let (valid, expected) = match name.as_str() {
             "depth" | "limit" | "context_lines" | "max_files" | "max_bytes_per_file" => {
                 (value.is_u64(), "a non-negative integer")
@@ -54,9 +57,8 @@ pub fn validate_params(params: &Value) -> Result<(), String> {
                 token_count(value).is_some(),
                 "a token count such as 5000 or \"50k\"",
             ),
-            "focus" | "workspace" | "target" | "ref" | "git_ref" | "sink" => {
-                (value.is_string(), "a string")
-            }
+            "focus" | "workspace" | "target" | "ref" | "git_ref" | "sink" | "category"
+            | "strength" => (value.is_string(), "a string"),
             "save_baseline" | "review" => (value.is_boolean(), "a boolean"),
             "include" => (
                 matches!(value.as_str(), Some("all" | "symbols" | "routes")),

@@ -256,3 +256,325 @@ fn mcp_rejects_invalid_values_and_accepts_numeric_tokens() {
     let ok = mcp(json!({"op": "pack_context", "files": [FILES[0]], "tokens": 1234}));
     assert!(ok.to_string().contains("1234"), "{ok}");
 }
+
+#[test]
+fn a_parameter_the_method_does_not_declare_is_ignored() {
+    let idx = index();
+    for (method, params) in [
+        ("cxpak/health", json!({"focus": 5})),
+        ("cxpak/overview", json!({"tokens": "bogus"})),
+        ("cxpak/drift", json!({"limit": "1"})),
+        ("cxpak/conventions", json!({"limit": "1"})),
+    ] {
+        call(&idx, method, params).expect(method);
+    }
+    let got = mcp(&idx, "cxpak_context", json!({"op": "stats", "depth": "x"}));
+    assert_ne!(got["result"]["isError"], true, "{got}");
+}
+
+fn mcp(index: &CodebaseIndex, tool: &str, args: Value) -> Value {
+    let snapshot = std::sync::Arc::new(std::sync::RwLock::new(None));
+    cxpak::commands::serve::handle_tool_call(
+        None,
+        tool,
+        &args,
+        index,
+        std::path::Path::new("/tmp"),
+        &snapshot,
+    )
+}
+
+fn mcp_json(index: &CodebaseIndex, tool: &str, args: Value) -> Value {
+    let got = mcp(index, tool, args);
+    serde_json::from_str(got["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn focus_is_a_path_prefix_and_a_trailing_slash_limits_it_to_a_folder() {
+    let mut idx = index();
+    let mut other = idx.files[0].as_ref().clone();
+    other.relative_path = "src/ab/six.rs".into();
+    idx.files.push(std::sync::Arc::new(other));
+    for (focus, expected) in [("src/a", 4), ("src/a/", 3), ("src/a/one", 1)] {
+        let lsp = call(&idx, "cxpak/overview", json!({"focus": focus})).unwrap();
+        assert_eq!(lsp["total_files"], expected, "LSP {focus}");
+        let args = json!({"op": "stats", "focus": focus});
+        assert_eq!(
+            mcp_json(&idx, "cxpak_context", args)["files"],
+            expected,
+            "MCP {focus}"
+        );
+    }
+}
+
+#[test]
+fn mcp_call_graph_unknown_target_is_an_error() {
+    let got = mcp(
+        &index(),
+        "cxpak_graph",
+        json!({"op": "call_graph", "target": "nope"}),
+    );
+    assert_eq!(got["result"]["isError"], true, "{got}");
+    assert!(got.to_string().contains("unknown target `nope`"), "{got}");
+}
+
+/// Compact size of one entry plus its separator, as the cap counts it.
+fn entry_bytes(edge: &CallEdge) -> usize {
+    serde_json::to_value(edge).unwrap().to_string().len() + 1
+}
+
+fn capped(edges: Vec<CallEdge>) -> Value {
+    let mut idx = index();
+    idx.call_graph.edges = edges;
+    call(&idx, "cxpak/callGraph", Value::Null).unwrap()
+}
+
+/// Edges whose entries add up to exactly `bytes`.
+fn edges_of(bytes: usize, name: &str) -> Vec<CallEdge> {
+    let one = edge(0, name, 1, name);
+    let count = bytes / entry_bytes(&one) - 1;
+    let mut edges = vec![one.clone(); count];
+    let mut last = one;
+    let rest = bytes - count * entry_bytes(&last);
+    last.caller_symbol += &"x".repeat(rest - entry_bytes(&last));
+    edges.push(last);
+    edges
+}
+
+#[test]
+fn the_cap_is_inclusive_and_cuts_whole_entries() {
+    use cxpak::lsp::methods::MAX_LIST_BYTES;
+    let mut edges = edges_of(MAX_LIST_BYTES, "alpha");
+    let count = edges.len();
+    let at = capped(edges.clone());
+    assert_eq!(at["edges"].as_array().unwrap().len(), count);
+    assert!(at.get("truncated").is_none());
+
+    edges.push(edge(0, "alpha", 1, "beta"));
+    let above = capped(edges);
+    assert_eq!(above["edges"].as_array().unwrap().len(), count);
+    assert_eq!(above["omitted"], 1);
+}
+
+#[test]
+fn a_single_entry_larger_than_the_cap_is_omitted() {
+    let got = capped(vec![edge(0, &"a".repeat(200 * 1024), 1, "beta")]);
+    assert_eq!(got["edges"], json!([]));
+    assert_eq!(got["total"], 1);
+    assert_eq!(got["omitted"], 1);
+    assert_eq!(got["truncated"], true);
+}
+
+#[test]
+fn non_ascii_names_are_counted_in_bytes_and_stay_whole() {
+    use cxpak::lsp::methods::MAX_LIST_BYTES;
+    let name = "функция_日本語";
+    let mut edges = edges_of(MAX_LIST_BYTES, name);
+    edges.push(edge(0, name, 1, name));
+    let got = capped(edges);
+    let shown = got["edges"].as_array().unwrap();
+    assert!(serde_json::to_string(shown).unwrap().len() <= MAX_LIST_BYTES + 1);
+    assert!(shown.iter().all(|e| e["callee_symbol"] == name));
+    assert_eq!(got["omitted"], 1);
+}
+
+/// A git repository with two commits and an uncommitted change in two directories.
+fn repo() -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().unwrap();
+    let git = git2::Repository::init(temp.path()).unwrap();
+    let signature = git2::Signature::now("t", "t@example.com").unwrap();
+    let write = |text: &str| {
+        for file in FILES {
+            let path = temp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("fn {text}() {{}}\n")).unwrap();
+        }
+    };
+    for text in ["first", "second"] {
+        write(text);
+        let mut staged = git.index().unwrap();
+        for file in FILES {
+            staged.add_path(std::path::Path::new(file)).unwrap();
+        }
+        staged.write().unwrap();
+        let tree = git.find_tree(staged.write_tree().unwrap()).unwrap();
+        let parent = git.head().ok().map(|h| h.peel_to_commit().unwrap());
+        let parents: Vec<_> = parent.iter().collect();
+        git.commit(Some("HEAD"), &signature, &signature, text, &tree, &parents)
+            .unwrap();
+    }
+    write("third");
+    temp
+}
+
+/// Imports and calls along one -> two -> three, mixed naming.
+fn rich_index(root: &std::path::Path) -> CodebaseIndex {
+    use cxpak::parser::language::{ParseResult, Symbol, SymbolKind, Visibility};
+    let symbol = |name: &str, visibility, body: &str| Symbol {
+        name: name.into(),
+        kind: SymbolKind::Function,
+        visibility,
+        signature: format!("fn {name}()"),
+        body: body.into(),
+        start_line: 1,
+        end_line: 3,
+    };
+    let names = ["alpha", "beta", "gamma", "deltaValue", "epsilon_value"];
+    let mut idx = index();
+    for (i, file) in idx.files.iter_mut().enumerate() {
+        let next = names.get(i + 1).copied().unwrap_or("done");
+        let body = format!("fn {}(input: u8) {{ {next}(input); }}", names[i]);
+        let file = std::sync::Arc::make_mut(file);
+        file.content = format!("pub {body}\nfn h() {{ x.unwrap(); }}\n");
+        file.parse_result = Some(ParseResult {
+            symbols: vec![
+                symbol(names[i], Visibility::Public, &body),
+                symbol("helper", Visibility::Private, "fn helper() {}"),
+            ],
+            imports: vec![],
+            exports: vec![],
+        });
+    }
+    for (from, to) in [(0, 1), (1, 2)] {
+        idx.graph
+            .add_edge(FILES[from], FILES[to], cxpak::schema::EdgeType::Import);
+    }
+    idx.conventions = cxpak::conventions::build_convention_profile(&idx, root);
+    let observed = idx.conventions.errors.unwrap_usage.as_mut().unwrap();
+    observed.percentage = 40.0;
+    idx
+}
+
+/// For each declared parameter, two requests that differ only in that parameter.
+fn probe(method: &str, name: &str) -> (Value, Value) {
+    let with = |base: Value, value: Value| {
+        let mut changed = base.clone();
+        if !changed.is_object() {
+            changed = json!({});
+        }
+        changed[name] = value;
+        (base, changed)
+    };
+    let none = || json!("src/nowhere");
+    let [one, two, three, ..] = FILES;
+    match (method, name) {
+        ("cxpak/conventions", "tokens") => with(json!({}), json!(1)),
+        ("cxpak/conventions", "category") => with(json!({}), json!("naming")),
+        ("cxpak/conventions", "strength") => with(json!({}), json!("convention")),
+        ("cxpak/blastRadius", "files") => with(json!({}), json!([three])),
+        ("cxpak/blastRadius", "file") => with(json!({}), json!(three)),
+        ("cxpak/blastRadius", "depth") => with(json!({"files": [three]}), json!(1)),
+        ("cxpak/blastRadius", "focus") => with(json!({"files": [three]}), none()),
+        ("cxpak/overview", "focus") => with(json!({}), none()),
+        ("cxpak/trace", "target" | "symbol") => with(json!({}), json!("alpha")),
+        ("cxpak/trace", "focus") => with(json!({"target": "alpha"}), none()),
+        ("cxpak/diff", "ref" | "git_ref") => with(json!({}), json!("HEAD~1")),
+        ("cxpak/diff", "focus") => with(json!({}), none()),
+        ("cxpak/diff", "tokens") => with(json!({}), json!(1)),
+        ("cxpak/diff", "review") => with(json!({}), json!(true)),
+        ("cxpak/diff", "max_files" | "max_bytes_per_file") => with(json!({}), json!(1)),
+        ("cxpak/search", "pattern" | "query") => with(json!({}), json!("src")),
+        ("cxpak/search", "limit") => with(json!({"pattern": "src"}), json!(1)),
+        ("cxpak/search", "focus") => with(json!({"pattern": "src"}), none()),
+        ("cxpak/apiSurface", "focus") => with(json!({}), none()),
+        ("cxpak/apiSurface", "include") => with(json!({}), json!("routes")),
+        ("cxpak/apiSurface", "tokens") => with(json!({}), json!(1)),
+        ("cxpak/deadCode", "focus" | "workspace") => with(json!({}), none()),
+        ("cxpak/deadCode", "limit") => with(json!({}), json!(1)),
+        ("cxpak/callGraph", "target") => with(json!({}), json!("alpha")),
+        ("cxpak/callGraph", "depth") => with(json!({"target": "alpha"}), json!(2)),
+        ("cxpak/callGraph", "focus" | "workspace") => with(json!({}), none()),
+        ("cxpak/graph", "op") => with(json!({}), json!("nodes")),
+        ("cxpak/graph", "id") => with(json!({"op": "node"}), json!(one)),
+        ("cxpak/graph", "from") => with(json!({"op": "path", "to": three}), json!(one)),
+        ("cxpak/graph", "to") => with(json!({"op": "path", "from": one}), json!(three)),
+        ("cxpak/graph", "direction") => with(json!({"op": "neighbors", "id": two}), json!("in")),
+        ("cxpak/graph", "seeds") => with(json!({"op": "subgraph"}), json!([one])),
+        ("cxpak/graph", "depth") => with(json!({"op": "subgraph", "seeds": [one]}), json!(2)),
+        ("cxpak/retrieval", "op") => with(json!({"query": "alpha"}), json!("search")),
+        ("cxpak/retrieval", "query") => with(json!({"op": "search"}), json!("alpha")),
+        ("cxpak/retrieval", "symbol") => with(json!({"op": "references"}), json!("alpha")),
+        ("cxpak/retrieval", "seeds") => with(json!({"op": "expand"}), json!([one])),
+        ("cxpak/retrieval", "depth") => with(json!({"op": "expand", "seeds": [one]}), json!(2)),
+        ("cxpak/retrieval", "limit") => with(json!({"op": "search", "query": "helper"}), json!(1)),
+        ("cxpak/predict", "files") => with(json!({}), json!([three])),
+        ("cxpak/predict", "depth") => with(json!({"files": [three]}), json!(1)),
+        ("cxpak/predict", "focus") => with(json!({"files": [three]}), none()),
+        ("cxpak/drift", "save_baseline") => with(json!({}), json!(true)),
+        ("cxpak/drift", "focus") => with(json!({}), none()),
+        ("cxpak/securitySurface", "focus") => with(json!({}), none()),
+        ("cxpak/dataFlow", "symbol") => with(json!({}), json!("alpha")),
+        ("cxpak/dataFlow", "sink") => with(json!({"symbol": "alpha"}), json!("beta")),
+        ("cxpak/dataFlow", "depth") => with(json!({"symbol": "alpha"}), json!(0)),
+        ("cxpak/dataFlow", "focus") => with(json!({"symbol": "alpha"}), none()),
+        _ => panic!("no probe for {method} `{name}`"),
+    }
+}
+
+#[test]
+fn every_declared_lsp_parameter_has_a_handler() {
+    use cxpak::lsp::methods::LSP_PARAMS;
+    let mut ignored = Vec::new();
+    for (method, names) in LSP_PARAMS {
+        for name in names.iter() {
+            let dir = repo();
+            let idx = rich_index(dir.path());
+            let (base, changed) = probe(method, name);
+            let run = |params| {
+                let got =
+                    cxpak::lsp::methods::handle_custom_method(method, params, &idx, dir.path());
+                match got {
+                    // Drift reports carry the time of the call.
+                    Ok(Some(mut v)) => {
+                        v.as_object_mut().map(|o| o.remove("generated_at"));
+                        v.to_string()
+                    }
+                    other => format!("{other:?}"),
+                }
+            };
+            let before = run(base.clone());
+            let mut after = run(changed);
+            if *name == "save_baseline" {
+                after = run(base);
+            }
+            if before == after {
+                ignored.push(format!("{method} {name}: {before:.300}"));
+            }
+        }
+    }
+    assert!(ignored.is_empty(), "{ignored:#?}");
+}
+
+/// Every input the catalog declares for an LSP capability is accepted by its method.
+#[test]
+fn catalog_inputs_are_lsp_parameters() {
+    // Not on LSP: search matches paths, the selectors are spelled `op`, and the
+    // per-file conventions data that `focus` narrows is not serialized.
+    let not_on_lsp = [
+        ("search", "context_lines"),
+        ("conventions", "focus"),
+        ("retrieval", "retrieval_op"),
+        ("graph", "graph_op"),
+    ];
+    for cap in cxpak::capability::catalog() {
+        if !cap.projections.lsp {
+            continue;
+        }
+        let mut words = cap.id.split('_');
+        let mut method = format!("cxpak/{}", words.next().unwrap());
+        for word in words {
+            method += &word[..1].to_uppercase();
+            method += &word[1..];
+        }
+        let (_, names) = cxpak::lsp::methods::LSP_PARAMS
+            .iter()
+            .find(|(m, _)| *m == method)
+            .unwrap_or_else(|| panic!("{method} is not listed"));
+        for input in cap.inputs {
+            assert!(
+                names.contains(input) || not_on_lsp.contains(&(cap.id, *input)),
+                "{method} ignores `{input}`"
+            );
+        }
+    }
+}

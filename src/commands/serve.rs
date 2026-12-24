@@ -3819,6 +3819,53 @@ fn build_data_summary(index: &CodebaseIndex, focus: Option<&str>) -> Value {
     })
 }
 
+/// The convention profile narrowed by the `category`, `strength` and `focus`
+/// parameters.
+pub(crate) fn filtered_conventions(index: &CodebaseIndex, args: &Value) -> Value {
+    let category = args
+        .get("category")
+        .and_then(|c| c.as_str())
+        .unwrap_or("all");
+    let strength_filter = args
+        .get("strength")
+        .and_then(|s| s.as_str())
+        .unwrap_or("all");
+    let focus = args.get("focus").and_then(|f| f.as_str());
+    let profile = &index.conventions;
+
+    let mut result = match category {
+        "naming" => serde_json::to_value(&profile.naming).unwrap_or_default(),
+        "imports" => serde_json::to_value(&profile.imports).unwrap_or_default(),
+        "errors" => serde_json::to_value(&profile.errors).unwrap_or_default(),
+        "dependencies" => serde_json::to_value(&profile.dependencies).unwrap_or_default(),
+        "testing" => serde_json::to_value(&profile.testing).unwrap_or_default(),
+        "visibility" => serde_json::to_value(&profile.visibility).unwrap_or_default(),
+        "functions" => serde_json::to_value(&profile.functions).unwrap_or_default(),
+        "git_health" => serde_json::to_value(&profile.git_health).unwrap_or_default(),
+        _ => serde_json::to_value(profile).unwrap_or_default(),
+    };
+
+    // Apply strength filter: remove observations whose strength is below threshold.
+    // Valid values: "convention" (≥90%), "trend" (≥70%), "mixed" (≥50%), "all".
+    let min_pct: f64 = match strength_filter {
+        "convention" => 90.0,
+        "trend" => 70.0,
+        "mixed" => 50.0,
+        _ => 0.0, // "all" — no filtering
+    };
+    if min_pct > 0.0 {
+        filter_observations_by_strength(&mut result, min_pct);
+    }
+
+    // Apply focus filter: prune file_contributions (if present) to entries
+    // whose path matches the prefix.
+    if let Some(focus_prefix) = focus {
+        filter_contributions_by_focus(&mut result, focus_prefix);
+    }
+
+    result
+}
+
 /// Dispatch a resolved capability `op` to its core. Each arm below is the former
 /// `cxpak_*` tool body, re-keyed to the catalog capability id (C3, ADR-0182);
 /// `graph`/`retrieval`/`data` are the newly MCP-surfaced cores.
@@ -3834,7 +3881,11 @@ fn dispatch_capability_op(
     // Every op reads it as a string.
     let mut args = args.clone();
     let tokens = args.as_object_mut().and_then(|map| map.remove("tokens"));
-    if let Err(e) = crate::capability::validate_params(&args) {
+    let declared = crate::capability::catalog()
+        .iter()
+        .find(|c| c.id == op)
+        .map_or(&[][..], |c| c.inputs);
+    if let Err(e) = crate::capability::validate_params(&args, declared) {
         return mcp_tool_error(id, &format!("Error: {e}"));
     }
     if let Some(value) = tokens {
@@ -4665,57 +4716,11 @@ fn dispatch_capability_op(
             )
         }
         "conventions" => {
-            let category = args
-                .get("category")
-                .and_then(|c| c.as_str())
-                .unwrap_or("all");
-            let strength_filter = args
-                .get("strength")
-                .and_then(|s| s.as_str())
-                .unwrap_or("all");
-            let focus = args.get("focus").and_then(|f| f.as_str());
             let token_budget = args
                 .get("tokens")
-                .and_then(|t| t.as_str())
-                .and_then(|t| crate::cli::parse_token_count(t).ok())
-                .or_else(|| {
-                    args.get("tokens")
-                        .and_then(|t| t.as_u64())
-                        .map(|n| n as usize)
-                })
+                .and_then(crate::capability::token_count)
                 .unwrap_or(crate::conventions::render::MAX_MCP_CONVENTIONS_TOKENS);
-
-            let profile = &index.conventions;
-
-            let mut result = match category {
-                "naming" => serde_json::to_value(&profile.naming).unwrap_or_default(),
-                "imports" => serde_json::to_value(&profile.imports).unwrap_or_default(),
-                "errors" => serde_json::to_value(&profile.errors).unwrap_or_default(),
-                "dependencies" => serde_json::to_value(&profile.dependencies).unwrap_or_default(),
-                "testing" => serde_json::to_value(&profile.testing).unwrap_or_default(),
-                "visibility" => serde_json::to_value(&profile.visibility).unwrap_or_default(),
-                "functions" => serde_json::to_value(&profile.functions).unwrap_or_default(),
-                "git_health" => serde_json::to_value(&profile.git_health).unwrap_or_default(),
-                _ => serde_json::to_value(profile).unwrap_or_default(),
-            };
-
-            // Apply strength filter: remove observations whose strength is below threshold.
-            // Valid values: "convention" (≥90%), "trend" (≥70%), "mixed" (≥50%), "all".
-            let min_pct: f64 = match strength_filter {
-                "convention" => 90.0,
-                "trend" => 70.0,
-                "mixed" => 50.0,
-                _ => 0.0, // "all" — no filtering
-            };
-            if min_pct > 0.0 {
-                filter_observations_by_strength(&mut result, min_pct);
-            }
-
-            // Apply focus filter: prune file_contributions (if present) to entries
-            // whose path matches the prefix.
-            if let Some(focus_prefix) = focus {
-                filter_contributions_by_focus(&mut result, focus_prefix);
-            }
+            let result = filtered_conventions(index, args);
 
             // Apply token budget AFTER category/strength/focus filters.
             // A narrow result already under budget returns in full with no omission marker.
@@ -4788,7 +4793,10 @@ fn dispatch_capability_op(
             let cg = &index.call_graph;
 
             let filtered: Vec<&crate::intelligence::call_graph::CallEdge> = match target {
-                Some(t) => cg.neighbourhood(t, depth),
+                Some(t) => match index.call_neighbourhood(t, depth) {
+                    Ok(edges) => edges,
+                    Err(e) => return mcp_tool_error(id, &format!("Error: {e}")),
+                },
                 None => cg.edges.iter().collect(),
             };
 
