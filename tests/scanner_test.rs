@@ -300,6 +300,53 @@ fn credential_files_are_never_scanned() {
     );
 }
 
+/// `tests/fixtures/secret_file_names.txt` as (must be excluded, known gaps).
+fn secret_name_corpus() -> (Vec<&'static str>, Vec<&'static str>) {
+    let (excluded, gaps) = include_str!("fixtures/secret_file_names.txt")
+        .split_once("\n[known-gaps]\n")
+        .expect("corpus has a [known-gaps] section");
+    let names = |section: &'static str| {
+        section
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>()
+    };
+    (names(excluded), names(gaps))
+}
+
+/// The root and subfolder spellings of `name` that the scanner keeps. Each name gets its own
+/// repository, so case variants do not collide on a case-insensitive file system.
+fn scanned_spellings(name: &str) -> Vec<String> {
+    let nested = format!("sub/dir/{name}");
+    let tmp = repo_with(&[name, &nested]);
+    scanned_paths(tmp.path())
+}
+
+#[test]
+fn every_corpus_secret_name_is_excluded() {
+    let (excluded, _) = secret_name_corpus();
+    assert!(!excluded.is_empty(), "corpus is empty");
+    let leaked: Vec<String> = excluded.iter().flat_map(|n| scanned_spellings(n)).collect();
+    assert!(
+        leaked.is_empty(),
+        "secret file names reached the index: {leaked:#?}"
+    );
+}
+
+#[test]
+fn every_known_gap_is_still_a_gap() {
+    let (_, gaps) = secret_name_corpus();
+    let closed: Vec<&str> = gaps
+        .into_iter()
+        .filter(|n| scanned_spellings(n).len() != 2)
+        .collect();
+    assert!(
+        closed.is_empty(),
+        "now excluded, move above [known-gaps]: {closed:#?}"
+    );
+}
+
 #[test]
 fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
     // The bound, and the reason this list is exact names rather than the `*secret*` /
@@ -315,6 +362,31 @@ fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
         "src/keyring.py",
         "src/env_loader.ts",
         "docs/secrets.md",
+        "src/credentials.rs",
+        "src/Credentials.java",
+        "docs/deploy_key.md",
+        "src/id_rsa_parser.go",
+        "src/ID_RSA_HELPER.RS",
+        "src/Keychain.swift",
+        "src/env.ts",
+        "src/config.env.ts",
+        "src/ssh_host_key.rs",
+        "src/key_properties.py",
+        "src/service_account.py",
+        "src/msal_token_cache.py",
+        "docs/client_secret.md",
+        "docs/tfstate.md",
+        "infra/variables.tf",
+        "infra/terraform.tfvars.example",
+        "src/private.rs",
+        "src/kdbx.rs",
+        "src/vault_pass.rs",
+        "docs/ovpn.md",
+        "config/wg.conf",
+        "config/config.json",
+        "config/settings.xml",
+        "src/kube/config",
+        "locales/hosts.yml",
     ];
     let tmp = repo_with(&sources);
     let scanned = scanned_paths(tmp.path());
