@@ -3673,8 +3673,11 @@ pub(crate) fn indexing_status_for(request: &Value) -> Value {
 /// How many lines the stdin thread holds for the loop, and the loop holds behind a running call.
 const MAX_WAITING_LINES: usize = 32;
 
-/// How often a running call is interrupted to answer waiting pings.
+/// How often a running call is interrupted to read the input while none arrives.
 const PING_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The same while input keeps arriving.
+const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Stack of the thread a tool call runs on: the usual size of a main thread.
 const CALL_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -3759,9 +3762,12 @@ fn call_answering_pings(
                 let _done = done;
                 tools_call(request)
             })?;
-        while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(PING_POLL) {
+        let mut pause = PING_POLL;
+        while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(pause) {
+            pause = PING_POLL;
             // Capped so that a steady stream of input cannot keep the finished call unnoticed.
-            for line in lines.try_iter().take(MAX_WAITING_LINES * 8) {
+            for line in lines.try_iter().take(MAX_WAITING_LINES) {
+                pause = BUSY_POLL;
                 let full = waiting.len() >= MAX_WAITING_LINES;
                 match line.as_ref().ok().and_then(|l| answer_during_call(l, full)) {
                     Some(Some(answer)) => write_message(writer, &answer)?,
@@ -8213,25 +8219,6 @@ mod tests {
         assert_eq!(ids, [json!(3), json!(1), json!(2)]);
     }
 
-    #[test]
-    fn lines_waiting_behind_a_call_are_bounded() {
-        let input: String = (0..500)
-            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
-            .collect();
-        let mut output = Vec::new();
-        let mut ran = 0;
-        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |request| {
-            if ran == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            ran += 1;
-            mcp_tool_result(request.get("id").cloned(), "done")
-        })
-        .unwrap();
-        assert!((2..=100).contains(&ran), "{ran} calls were held and run");
-        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 500);
-    }
-
     /// Output that another thread can watch while the loop writes it.
     #[derive(Clone, Default)]
     struct SharedOutput(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -8294,6 +8281,28 @@ mod tests {
             let message = refused["error"]["message"].as_str().unwrap();
             assert!(message.contains("Too many calls are waiting"), "{message}");
         }
+    }
+
+    #[test]
+    fn lines_waiting_behind_a_call_are_bounded() {
+        let input: String = (0..500)
+            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
+            .collect();
+        let output = SharedOutput::default();
+        let watched = output.clone();
+        let mut ran = 0;
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output.clone(), &mut |request| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ran == 0 && watched.messages().len() < 467 && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ran += 1;
+            mcp_tool_result(request.get("id").cloned(), "done")
+        })
+        .unwrap();
+        assert_eq!(ran, 33, "calls held and run");
+        assert_eq!(output.messages().len(), 500);
     }
 
     #[test]
