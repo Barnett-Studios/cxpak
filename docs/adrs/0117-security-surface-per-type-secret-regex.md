@@ -50,7 +50,7 @@ The set gains one per-type pattern, `private_key`: a PEM `BEGIN ... PRIVATE KEY`
 
 The assignment keywords (`password`, `secret`, `api_key`, `token`) count wherever a word of the identifier ends in one, including quoted JSON/YAML keys and the `apiKey` and `api-key` spellings. An identifier whose last word describes a secret (`secret_name`, `passwordResetUrl`, `token_count`) is not reported. For every shape other than an unquoted identifier ending in the keyword, the value must also contain no whitespace and must not read as a name (`auth_token`, `accessToken`, `AWS_SECRET_ACCESS_KEY`), and a quoted key's value must not repeat the key (`"password": "Password"`).
 
-For any shape, a value is left out as a placeholder only when the whole of it is `${NAME}`, `$NAME` written in one case without digits, `<...>`, `your` or `replace` followed by lowercase words, or one character other than a digit repeated. Everything else is reported, including other template syntaxes on an identifier ending in the keyword: a missed secret costs more than a false alarm.
+For an unquoted identifier ending in the keyword, assigned with `=` or `:`, no placeholder rule applies: what was reported before this amendment still is. In every other shape a value is left out as a placeholder only when the whole of it is `${NAME}`, `<lowercase words>`, `changeme`, `your_api_key_here`, `your_password_here`, or one character repeated.
 
 There is still no entropy matching. Not detected: unquoted values, declarations with a type annotation, Go's `:=`, a keyword glued to a following lowercase word (`secretkey`), plurals (`secrets_prod`) and PGP armor.
 

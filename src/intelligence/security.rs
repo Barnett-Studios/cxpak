@@ -115,8 +115,8 @@ const SECRET_PATTERNS: &[SecretSpec] = &[
     // An identifier that ends in the keyword: `db_password = "…"`.
     SecretSpec {
         name: "password_assignment",
-        pattern: r#"(?i)(?:password|secret|api_key|token)\s*[:=]\s*["'](?P<value>[^"']{8,})["']"#,
-        accepts: |_, cap| !is_placeholder(&cap["value"]),
+        pattern: r#"(?i)(?:password|secret|api_key|token)\s*[:=]\s*["'][^"']{8,}["']"#,
+        accepts: |_, _| true,
     },
     // Every other shape: `secret_access_key = "…"`, `apiKey = "…"`, `"password": "…"`.
     // Here a value holds no whitespace.
@@ -168,11 +168,12 @@ const DESCRIPTOR_WORDS: &[&str] = &[
 ];
 
 static RE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:\$\{[A-Za-z_][A-Za-z0-9_.]*\}|\$(?:[A-Z_]+|[a-z_]+)|<[^<>]*>|(?:your|replace)(?:[_ -][a-z]+)+)$",
-    )
-    .expect("RE_PLACEHOLDER")
+    Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_.]*\}|<[a-z]+(?:[ _-][a-z]+)*>)$")
+        .expect("RE_PLACEHOLDER")
 });
+
+/// Whole values that stand in for a secret.
+const PLACEHOLDER_VALUES: [&str; 3] = ["changeme", "your_api_key_here", "your_password_here"];
 
 static RE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -181,15 +182,12 @@ static RE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("RE_NAME")
 });
 
-/// A value that is clearly not a secret, taken as a whole: `${NAME}`, `$NAME` in one
-/// case without digits, `<...>`, `your`/`replace` followed by lowercase words, or one
-/// character other than a digit repeated as a mask.
+/// A value that is clearly not a secret, taken as a whole: `${NAME}`, `<lowercase words>`,
+/// one of `PLACEHOLDER_VALUES`, or one character repeated.
 fn is_placeholder(value: &str) -> bool {
     let mut chars = value.chars();
-    let is_mask = chars
-        .next()
-        .is_some_and(|first| !first.is_numeric() && chars.all(|c| c == first));
-    is_mask || RE_PLACEHOLDER.is_match(value)
+    let is_mask = chars.next().is_some_and(|first| chars.all(|c| c == first));
+    is_mask || PLACEHOLDER_VALUES.contains(&value) || RE_PLACEHOLDER.is_match(value)
 }
 
 /// Whether a word of `identifier` ends in a secret keyword and its last word does
@@ -263,6 +261,15 @@ fn assigns_under_other_shape(content: &str, cap: &Captures) -> bool {
     names_a_secret(identifier) && !RE_NAME.is_match(value) && !is_placeholder(value)
 }
 
+#[cfg(test)]
+thread_local!(static LINE_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+fn count_newlines(text: &str) -> usize {
+    #[cfg(test)]
+    LINE_BYTES_READ.set(LINE_BYTES_READ.get() + text.len());
+    text.matches('\n').count()
+}
+
 pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern> {
     if should_exclude_from_secret_scan(file_path) {
         return vec![];
@@ -291,7 +298,7 @@ pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern
             {
                 continue;
             }
-            line += content[counted..found.start()].matches('\n').count();
+            line += count_newlines(&content[counted..found.start()]);
             counted = found.start();
             // Take the first 4 characters by Unicode scalar, not bytes — a
             // multi-byte char (e.g. `…` = 3 bytes) inside the match will
@@ -921,13 +928,7 @@ mod tests {
             ("secret_access_key", "${AWS_SECRET_ACCESS_KEY}"),
             ("secret_access_key", "${{ secrets.AWS_SECRET }}"),
             ("secret_access_key", ""),
-            ("password", "${DB_PASSWORD}"),
-            ("password", "$DB_PASSWORD"),
-            ("password", "********"),
-            ("password", "xxxxxxxxxxxx"),
             ("password", ""),
-            ("api_key", "<your-api-key>"),
-            ("api_key", "your_api_key_here"),
         ];
         let lines = [
             r#"password = os.environ["DB_PASSWORD"]"#,
@@ -940,7 +941,6 @@ mod tests {
             r#"{"password": "VARCHAR(255)"}"#,
             r#"{"password": "Enter your password"}"#,
             r#"{"@types/jsonwebtoken-types": "workspace:latest"}"#,
-            r#"{"eos_token": "<|endoftext|>"}"#,
             r#"{"token": "entity.name.function"}"#,
             r#"RESET_TOKEN_PAGE_PATH: "/reset-token""#,
             r#"password_reset_view = "/account/reset""#,
@@ -956,64 +956,131 @@ mod tests {
         assert!(noisy.is_empty(), "benign declarations reported: {noisy:#?}");
     }
 
+    /// Patterns whose every finding stays reported.
+    const REFERENCE: [(&str, &str); 5] = [
+        ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
+        ("github_pat", r"ghp_[a-zA-Z0-9]{36}"),
+        (
+            "password_assignment",
+            concat!(
+                r#"(?i)(password|secret|api_key|token)"#,
+                r#"\s*[:=]\s*["'][^"']{8,}["']"#
+            ),
+        ),
+        ("connection_string", r"://[^:]+:[^@]+@"),
+        ("slack_token", r"xox[baprs]-[0-9a-zA-Z-]{10,}"),
+    ];
+
     #[test]
-    fn test_secret_only_listed_placeholders_hide_a_trailing_keyword_value() {
+    fn test_secret_reports_everything_the_reference_patterns_find() {
+        let values = [
+            FAKE_VALUE,
+            "<Zq7Fake9Lm2PqRs>",
+            "<your-api-key>",
+            "$correcthorsebattery",
+            "$ABCDEFGHIJKL",
+            "$DB_PASSWORD",
+            "your_correcthorsebattery",
+            "your_api_key_here",
+            "replace_me_correcthorse",
+            "changeme",
+            "${DB_PASSWORD}",
+            "${{ secrets.DEPLOY }}",
+            "{{ deploy_token }}",
+            "$(cat /run/secrets/db)",
+            "%DB_PASSWORD%",
+            "{access_token}",
+            "[FILTERED]",
+            "********",
+            "xxxxxxxxxxxx",
+            "00000000",
+            "correct horse battery",
+            "auth_token",
+            "Passwords do not match",
+            "/account/reset",
+            "Contraseña",
+        ];
+        let shapes: [fn(&str, &str) -> String; 9] = [
+            |name, value| format!("{name} = \"{value}\""),
+            |name, value| format!("{name}='{value}'"),
+            |name, value| format!("{name}: \"{value}\""),
+            |name, value| format!("export {}=\"{value}\"", name.to_uppercase()),
+            |name, value| format!("{{\"x\": 1, {name}: \"{value}\"}}"),
+            |name, value| format!("cfg[\"x\"]; {name} = \"{value}\";"),
+            |name, value| format!("const db_{name} = \"{value}\";"),
+            |name, value| format!("  - {name}: '{value}'"),
+            |name, value| format!("a=\"b\",{name}:\"{value}\",c=1"),
+        ];
+        let mut table = Vec::new();
+        for value in values {
+            for name in TRAILING_KEYWORDS {
+                table.extend(shapes.iter().map(|shape| shape(name, value)));
+            }
+        }
+        let lines: Vec<String> = table
+            .into_iter()
+            .chain([
+                format!("id = AKIA{}", "Q".repeat(16)),
+                format!("t = ghp_{}", "q".repeat(36)),
+                format!("url = postgres://user:{FAKE_VALUE}@db/app"),
+                format!("hook: xoxb-{}", "1".repeat(12)),
+            ])
+            .collect();
+        let found = scan_secret_patterns(&lines.join("\n"), "src/config.js");
+        for (name, pattern) in REFERENCE {
+            let pattern = Regex::new(pattern).unwrap();
+            let expected: Vec<usize> = (1..=lines.len())
+                .filter(|&line| pattern.is_match(&lines[line - 1]))
+                .collect();
+            assert!(!expected.is_empty(), "{name} matches nothing in the table");
+            let missing: Vec<&String> = expected
+                .iter()
+                .filter(|&&line| {
+                    !found
+                        .iter()
+                        .any(|f| f.pattern_name == name && f.line == line)
+                })
+                .map(|&line| &lines[line - 1])
+                .collect();
+            assert!(missing.is_empty(), "{name} lost: {missing:#?}");
+        }
+    }
+
+    #[test]
+    fn test_secret_placeholders_are_silent_in_other_shapes() {
         let placeholders = [
             "${DB_PASSWORD}",
             "${db.password}",
-            "$DB_PASSWORD",
-            "$db_password",
-            "<your-api-key>",
             "********",
             "xxxxxxxxxxxx",
-            "XXXXXXXXXXXX",
+            "00000000",
+            "<your-api-key>",
+            "<password>",
+            "changeme",
             "your_api_key_here",
-            "your-password-here",
-            "your password here",
-            "replace_with_api_key",
-            "replace-me-now",
+            "your_password_here",
         ];
         let secrets = [
-            "your_Fake7Value9",
-            "Your-Fake-Pass-2026",
-            "your_fake_value_9",
-            "your_Fake_Value",
-            "yourfakevalue",
-            "replace_me_Fake7",
-            "REPLACE_WITH_API_KEY",
-            "$FAKEKEY7X",
-            "$FakeKeyValue",
-            "$(cat /run/secrets/db)",
+            "<Zq7Fake9Lm2PqRs>",
+            "<Correcthorse>",
+            "$correcthorsebattery",
+            "$ABCDEFGHIJKL",
+            "your-correcthorsebattery",
+            "your_api_key_here9",
             "${FAKE}Value9",
-            "<fake>Value9>x",
-            "%DB_PASSWORD%",
-            "{{ deploy_token }}",
-            "${{ secrets.DEPLOY }}",
-            "{access_token}",
-            "[FILTERED]",
-            "00000000",
-            "xxxx1234",
             "**..**..",
         ];
-        let plain_assignment = Regex::new(concat!(
-            r#"(?i)(password|secret|api_key|token)"#,
-            r#"\s*[:=]\s*["'][^"']{8,}["']"#,
-        ))
-        .unwrap();
-        for name in TRAILING_KEYWORDS {
-            for (value, expected) in placeholders
-                .iter()
-                .map(|value| (value, 0))
-                .chain(secrets.iter().map(|value| (value, 1)))
-            {
-                let content = assignment(name, value);
-                assert!(plain_assignment.is_match(&content), "{content}");
-                assert_eq!(
-                    findings(&content, "password_assignment").len(),
-                    expected,
-                    "{content}"
-                );
-            }
+        for (value, expected) in placeholders
+            .iter()
+            .map(|value| (value, 0))
+            .chain(secrets.iter().map(|value| (value, 1)))
+        {
+            let content = assignment("password2", value);
+            assert_eq!(
+                findings(&content, "password_assignment").len(),
+                expected,
+                "{content}"
+            );
         }
     }
 
@@ -1132,24 +1199,18 @@ mod tests {
     }
 
     #[test]
-    fn test_secret_scan_time_is_linear_in_findings_on_one_line() {
-        let fastest_scan = |count: usize| {
-            let content = (assignment("secret_a", FAKE_VALUE) + ";").repeat(count);
-            (0..3)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    let found = scan_secret_patterns(&content, "src/big.js");
-                    let elapsed = started.elapsed();
-                    assert_eq!(found.len(), count);
-                    assert!(found.iter().all(|finding| finding.line == 1));
-                    elapsed
-                })
-                .min()
-                .unwrap()
-        };
-        let (small, large) = (fastest_scan(2_000), fastest_scan(16_000));
-        // Eight times the input: about 8x when linear, about 64x when quadratic.
-        assert!(large < small * 24, "{small:?} -> {large:?}");
+    fn test_secret_scan_counts_lines_in_one_pass() {
+        let content = (assignment("secret_a", FAKE_VALUE) + ";\n").repeat(1_000);
+        LINE_BYTES_READ.set(0);
+        let found = scan_secret_patterns(&content, "src/big.js");
+        let lines: Vec<usize> = found.iter().map(|finding| finding.line).collect();
+        assert_eq!(lines, (1..=1_000).collect::<Vec<_>>());
+        let read = LINE_BYTES_READ.get();
+        assert!(
+            read > content.len() / 2 && read <= content.len(),
+            "read {read} of {} bytes",
+            content.len()
+        );
     }
 
     #[test]
