@@ -169,7 +169,7 @@ const DESCRIPTOR_WORDS: &[&str] = &[
 
 static RE_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?:\$\{\{.*\}\}|\$\{[a-z_][a-z0-9_.]*\}|\$\(.*\)|(?-i:\$[A-Z_][A-Z0-9_]*)|\{\{.*\}\}|\{[a-z0-9_.]*\}|<[^<>]*>|\[[a-z_]+\]|%[a-z0-9_]+%|[*x.]+|(?:your|replace_with|replace_me)[_-].*)$",
+        r"^(?:\$\{[A-Za-z_][A-Za-z0-9_.]*\}|\$(?:[A-Z_]+|[a-z_]+)|<[^<>]*>|(?:your|replace)(?:[_ -][a-z]+)+)$",
     )
     .expect("RE_PLACEHOLDER")
 });
@@ -181,9 +181,15 @@ static RE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("RE_NAME")
 });
 
-/// A value that stands in for a secret: an interpolation, a mask or a `your_…` stand-in.
+/// A value that is clearly not a secret, taken as a whole: `${NAME}`, `$NAME` in one
+/// case without digits, `<...>`, `your`/`replace` followed by lowercase words, or one
+/// character other than a digit repeated as a mask.
 fn is_placeholder(value: &str) -> bool {
-    RE_PLACEHOLDER.is_match(value)
+    let mut chars = value.chars();
+    let is_mask = chars
+        .next()
+        .is_some_and(|first| !first.is_numeric() && chars.all(|c| c == first));
+    is_mask || RE_PLACEHOLDER.is_match(value)
 }
 
 /// Whether a word of `identifier` ends in a secret keyword and its last word does
@@ -234,15 +240,9 @@ fn is_quoted_key(content: &str, at: usize, quote: &str) -> bool {
         .is_some_and(|before| before.is_empty() || before.ends_with(['\n', '{', ',', '-']))
 }
 
-/// A quoted key's value that only labels the field: `"password": "Password"`.
-fn is_label(value: &str, keyword_onwards: &str) -> bool {
-    let mut chars = value.chars();
-    value.eq_ignore_ascii_case(keyword_onwards)
-        || chars.next().is_some_and(char::is_uppercase) && chars.all(char::is_lowercase)
-}
-
 /// Acceptance for the shapes outside the trailing-keyword pattern. These are held
-/// to a stricter standard: the value does not read as a name.
+/// to a stricter standard: the value does not read as a name, and a quoted key's
+/// value does not repeat the key.
 fn assigns_under_other_shape(content: &str, cap: &Captures) -> bool {
     let (Some(whole), Some(tail)) = (cap.get(0), cap.name("tail")) else {
         return false;
@@ -255,7 +255,9 @@ fn assigns_under_other_shape(content: &str, cap: &Captures) -> bool {
         if TRAILING_KEYWORDS.iter().any(|k| lower.ends_with(k)) {
             return false;
         }
-    } else if !is_quoted_key(content, whole.start(), quote) || is_label(value, identifier) {
+    } else if !is_quoted_key(content, whole.start(), quote)
+        || value.eq_ignore_ascii_case(identifier)
+    {
         return false;
     }
     names_a_secret(identifier) && !RE_NAME.is_match(value) && !is_placeholder(value)
@@ -274,6 +276,8 @@ pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern
             Err(_) => continue,
         };
 
+        // Matches arrive in order, so lines are counted once, from each to the next.
+        let (mut line, mut counted) = (1, 0);
         for cap in re.captures_iter(content) {
             let Some(found) = cap.get(0) else {
                 continue;
@@ -287,11 +291,8 @@ pub fn scan_secret_patterns(content: &str, file_path: &str) -> Vec<SecretPattern
             {
                 continue;
             }
-            let line = content[..found.start()]
-                .chars()
-                .filter(|&c| c == '\n')
-                .count()
-                + 1;
+            line += content[counted..found.start()].matches('\n').count();
+            counted = found.start();
             // Take the first 4 characters by Unicode scalar, not bytes — a
             // multi-byte char (e.g. `…` = 3 bytes) inside the match will
             // panic `&matched[..4]` on a char boundary.
@@ -869,6 +870,10 @@ mod tests {
             // Shapes whose value may hold anything that is not a placeholder.
             assignment("secret_token", "correct horse battery"),
             assignment("password", "$ecretPassw0rd"),
+            // One capitalised word is a password like any other.
+            r#"{"password": "Correcthorse"}"#.to_string(),
+            r#"{"password": "Contraseña"}"#.to_string(),
+            r#"{"password": "[FILTERED]"}"#.to_string(),
         ];
         for content in &declarations {
             assert_eq!(
@@ -918,16 +923,11 @@ mod tests {
             ("secret_access_key", ""),
             ("password", "${DB_PASSWORD}"),
             ("password", "$DB_PASSWORD"),
-            ("password", "$(cat /run/secrets/db)"),
-            ("password", "%DB_PASSWORD%"),
             ("password", "********"),
             ("password", "xxxxxxxxxxxx"),
             ("password", ""),
             ("api_key", "<your-api-key>"),
             ("api_key", "your_api_key_here"),
-            ("api_key", "REPLACE_WITH_API_KEY"),
-            ("token", "{{ deploy_token }}"),
-            ("token", "{access_token}"),
         ];
         let lines = [
             r#"password = os.environ["DB_PASSWORD"]"#,
@@ -937,9 +937,7 @@ mod tests {
             r#"url = "grant?token_type=" + kind + "&next=1""#,
             r#"{"password": "Password"}"#,
             r#"{"password": "password"}"#,
-            r#"{"password": "Contraseña"}"#,
             r#"{"password": "VARCHAR(255)"}"#,
-            r#"{"password": "[FILTERED]"}"#,
             r#"{"password": "Enter your password"}"#,
             r#"{"@types/jsonwebtoken-types": "workspace:latest"}"#,
             r#"{"eos_token": "<|endoftext|>"}"#,
@@ -956,6 +954,67 @@ mod tests {
             .filter(|content| !findings(content, "password_assignment").is_empty())
             .collect();
         assert!(noisy.is_empty(), "benign declarations reported: {noisy:#?}");
+    }
+
+    #[test]
+    fn test_secret_only_listed_placeholders_hide_a_trailing_keyword_value() {
+        let placeholders = [
+            "${DB_PASSWORD}",
+            "${db.password}",
+            "$DB_PASSWORD",
+            "$db_password",
+            "<your-api-key>",
+            "********",
+            "xxxxxxxxxxxx",
+            "XXXXXXXXXXXX",
+            "your_api_key_here",
+            "your-password-here",
+            "your password here",
+            "replace_with_api_key",
+            "replace-me-now",
+        ];
+        let secrets = [
+            "your_Fake7Value9",
+            "Your-Fake-Pass-2026",
+            "your_fake_value_9",
+            "your_Fake_Value",
+            "yourfakevalue",
+            "replace_me_Fake7",
+            "REPLACE_WITH_API_KEY",
+            "$FAKEKEY7X",
+            "$FakeKeyValue",
+            "$(cat /run/secrets/db)",
+            "${FAKE}Value9",
+            "<fake>Value9>x",
+            "%DB_PASSWORD%",
+            "{{ deploy_token }}",
+            "${{ secrets.DEPLOY }}",
+            "{access_token}",
+            "[FILTERED]",
+            "00000000",
+            "xxxx1234",
+            "**..**..",
+        ];
+        let plain_assignment = Regex::new(concat!(
+            r#"(?i)(password|secret|api_key|token)"#,
+            r#"\s*[:=]\s*["'][^"']{8,}["']"#,
+        ))
+        .unwrap();
+        for name in TRAILING_KEYWORDS {
+            for (value, expected) in placeholders
+                .iter()
+                .map(|value| (value, 0))
+                .chain(secrets.iter().map(|value| (value, 1)))
+            {
+                let content = assignment(name, value);
+                assert!(plain_assignment.is_match(&content), "{content}");
+                assert_eq!(
+                    findings(&content, "password_assignment").len(),
+                    expected,
+                    "{content}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1070,6 +1129,27 @@ mod tests {
         ]
         .concat();
         assert!(scan_secret_patterns(&content, "src/big.js").is_empty());
+    }
+
+    #[test]
+    fn test_secret_scan_time_is_linear_in_findings_on_one_line() {
+        let fastest_scan = |count: usize| {
+            let content = (assignment("secret_a", FAKE_VALUE) + ";").repeat(count);
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let found = scan_secret_patterns(&content, "src/big.js");
+                    let elapsed = started.elapsed();
+                    assert_eq!(found.len(), count);
+                    assert!(found.iter().all(|finding| finding.line == 1));
+                    elapsed
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (fastest_scan(2_000), fastest_scan(16_000));
+        // Eight times the input: about 8x when linear, about 64x when quadratic.
+        assert!(large < small * 24, "{small:?} -> {large:?}");
     }
 
     #[test]
