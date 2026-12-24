@@ -3722,8 +3722,26 @@ fn write_message(writer: &mut impl std::io::Write, message: &Value) -> std::io::
     writer.flush()
 }
 
-/// Run one tool call while answering the `ping`s that arrive meanwhile. Other lines go to
-/// `waiting`, in order, for after the call.
+/// What to do now with a line that arrives during a call: the answer to write at once, or `None`
+/// to let it wait. A `ping` is always answered. With [`MAX_WAITING_LINES`] already waiting, a
+/// request is refused and anything else that needs no answer is dropped.
+fn answer_during_call(line: &str, full: bool) -> Option<Option<Value>> {
+    let request = serde_json::from_str::<Value>(line).ok();
+    let id = request.as_ref().and_then(|r| r.get("id")).cloned();
+    if request.as_ref().is_some_and(|r| r["method"] == "ping") {
+        return Some(Some(mcp_response(id, json!({}))));
+    }
+    if !full {
+        return None;
+    }
+    let refusal = format!(
+        "Too many calls are waiting (limit {MAX_WAITING_LINES}); send this one again later"
+    );
+    Some(id.map(|id| mcp_error_response(Some(id), -32000, &refusal)))
+}
+
+/// Run one tool call while answering the lines that arrive meanwhile, as
+/// [`answer_during_call`] says. The others go to `waiting`, in order, for after the call.
 fn call_answering_pings(
     request: &Value,
     tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
@@ -3742,18 +3760,12 @@ fn call_answering_pings(
                 tools_call(request)
             })?;
         while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(PING_POLL) {
-            while waiting.len() < MAX_WAITING_LINES {
-                let Ok(line) = lines.try_recv() else { break };
-                let ping = line
-                    .as_ref()
-                    .ok()
-                    .and_then(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter(|r| r["method"] == "ping");
-                match ping {
-                    Some(ping) => {
-                        let pong = mcp_response(ping.get("id").cloned(), json!({}));
-                        write_message(writer, &pong)?;
-                    }
+            // Capped so that a steady stream of input cannot keep the finished call unnoticed.
+            for line in lines.try_iter().take(MAX_WAITING_LINES * 8) {
+                let full = waiting.len() >= MAX_WAITING_LINES;
+                match line.as_ref().ok().and_then(|l| answer_during_call(l, full)) {
+                    Some(Some(answer)) => write_message(writer, &answer)?,
+                    Some(None) => {}
                     None => waiting.push_back(line),
                 }
             }
@@ -3767,7 +3779,7 @@ fn call_answering_pings(
 /// The JSON-RPC loop with the `tools/call` backend injected. `initialize`, `ping`, `tools/list`,
 /// notifications and parse errors are answered here; `tools_call` receives each `tools/call`
 /// request and returns the complete JSON-RPC response. Calls run one at a time, in order; a
-/// `ping` is answered while one runs.
+/// `ping` is answered while one runs, and only [`MAX_WAITING_LINES`] requests wait behind it.
 fn mcp_dispatch_loop(
     lines: Lines,
     writer: &mut impl std::io::Write,
@@ -8201,40 +8213,87 @@ mod tests {
         assert_eq!(ids, [json!(3), json!(1), json!(2)]);
     }
 
-    /// Counts the lines handed out, one byte at a time so nothing is read ahead.
-    struct CountedLines<'a>(&'a [u8], Arc<std::sync::atomic::AtomicUsize>);
-
-    impl std::io::Read for CountedLines<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.0.read(&mut buf[..1])?;
-            if buf[..n] == *b"\n" {
-                self.1.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(n)
-        }
-    }
-
     #[test]
     fn lines_waiting_behind_a_call_are_bounded() {
         let input: String = (0..500)
             .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
             .collect();
-        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let reader =
-            std::io::BufReader::with_capacity(1, CountedLines(input.as_bytes(), read.clone()));
         let mut output = Vec::new();
-        let mut read_during_first = None;
-        mcp_stdio_loop_backend(reader, &mut output, &mut |request| {
-            if read_during_first.is_none() {
+        let mut ran = 0;
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |request| {
+            if ran == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                read_during_first = Some(read.load(Ordering::SeqCst));
+            }
+            ran += 1;
+            mcp_tool_result(request.get("id").cloned(), "done")
+        })
+        .unwrap();
+        assert!((2..=100).contains(&ran), "{ran} calls were held and run");
+        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 500);
+    }
+
+    /// Output that another thread can watch while the loop writes it.
+    #[derive(Clone, Default)]
+    struct SharedOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl SharedOutput {
+        fn messages(&self) -> Vec<Value> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .split_inclusive('\n')
+                .filter(|l| l.ends_with('\n'))
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    impl std::io::Write for SharedOutput {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_ping_behind_many_waiting_calls_is_answered_and_the_excess_calls_are_refused() {
+        let mut input: String = (0..40)
+            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
+            .collect();
+        input.push_str("{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\"}\n");
+        let output = SharedOutput::default();
+        let watched = output.clone();
+        let mut pinged_during_first = None;
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output.clone(), &mut |request| {
+            if pinged_during_first.is_none() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let ponged = || watched.messages().iter().any(|m| m["id"] == 999);
+                while !ponged() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                pinged_during_first = Some(ponged());
             }
             mcp_tool_result(request.get("id").cloned(), "done")
         })
         .unwrap();
-        let waiting = read_during_first.expect("a call ran");
-        assert!((2..=100).contains(&waiting), "{waiting} lines read ahead");
-        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 500);
+        assert_eq!(pinged_during_first, Some(true));
+        let messages = output.messages();
+        let ids = |refused: bool| -> Vec<u64> {
+            messages
+                .iter()
+                .filter(|m| m["id"] != 999 && m["error"].is_object() == refused)
+                .map(|m| m["id"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(ids(false), (0..=32).collect::<Vec<_>>());
+        assert_eq!(ids(true), (33..40).collect::<Vec<_>>());
+        for refused in messages.iter().filter(|m| m["error"].is_object()) {
+            let message = refused["error"]["message"].as_str().unwrap();
+            assert!(message.contains("Too many calls are waiting"), "{message}");
+        }
     }
 
     #[test]

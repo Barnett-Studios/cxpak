@@ -123,15 +123,11 @@ pub fn validate_run_dir(dir: &Path) -> Result<(), IpcError> {
 pub fn private_run_dir(base: &Path) -> Result<PathBuf, IpcError> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = base.join(format!("cxpak-{}", effective_uid()));
-    match std::fs::symlink_metadata(&dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(base).map_err(IpcError::Io)?;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(IpcError::Io)?;
-        }
+    std::fs::create_dir_all(base).map_err(IpcError::Io)?;
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        // Whatever is there, made by this caller or not, has to pass the validation.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(IpcError::Io(e)),
     }
     validate_run_dir(&dir)?;
@@ -212,29 +208,32 @@ fn is_absent(e: &std::io::Error) -> bool {
     )
 }
 
-/// Longest accepted limit for one request: seven days.
-const MAX_REQUEST_LIMIT_SECS: u64 = 7 * 24 * 60 * 60;
+/// Longest accepted wait or limit: seven days.
+const MAX_WAIT_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// The limit for one forwarded request, and a warning when `value` is not a usable one.
-fn request_limit(value: Option<std::ffi::OsString>) -> (Duration, Option<String>) {
-    let default = Timeouts::default().request;
+/// The number of seconds that the variable `name` sets, and a warning when `value` is not a
+/// usable one.
+fn seconds_setting(
+    name: &str,
+    value: Option<std::ffi::OsString>,
+    default: Duration,
+) -> (Duration, Option<String>) {
     let Some(value) = value else {
         return (default, None);
     };
     match value.to_str().and_then(|v| v.parse::<u64>().ok()) {
-        Some(secs @ 1..=MAX_REQUEST_LIMIT_SECS) => (Duration::from_secs(secs), None),
+        Some(secs @ 1..=MAX_WAIT_SECS) => (Duration::from_secs(secs), None),
         Some(secs) if secs > 0 => (
-            Duration::from_secs(MAX_REQUEST_LIMIT_SECS),
+            Duration::from_secs(MAX_WAIT_SECS),
             Some(format!(
-                "cxpak: {ENV_REQUEST_TIMEOUT_SECS} is at most {MAX_REQUEST_LIMIT_SECS} seconds; \
-                 using that instead of {secs}"
+                "cxpak: {name} is at most {MAX_WAIT_SECS} seconds; using that instead of {secs}"
             )),
         ),
         _ => (
             default,
             Some(format!(
-                "cxpak: {ENV_REQUEST_TIMEOUT_SECS} must be a whole number of seconds above 0, \
-                 not {value:?}; using {}",
+                "cxpak: {name} must be a whole number of seconds above 0, not {value:?}; \
+                 using {}",
                 default.as_secs()
             )),
         ),
@@ -262,25 +261,25 @@ impl ClientConfig {
         let base = run_base(&|k| std::env::var_os(k))
             .ok_or_else(|| IpcError::Unavailable("no run directory base".into()))?;
         let mut timeouts = Timeouts::default();
-        let (limit, warning) = request_limit(std::env::var_os(ENV_REQUEST_TIMEOUT_SECS));
-        if let Some(warning) = warning {
-            eprintln!("{warning}");
-        }
-        timeouts.request = limit;
-        let secs = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|s| *s > 0)
-                .unwrap_or(default)
+        let secs = |name: &str, default: Duration| {
+            let (value, warning) = seconds_setting(name, std::env::var_os(name), default);
+            if let Some(warning) = warning {
+                eprintln!("{warning}");
+            }
+            value
         };
-        let spawn_wait = Duration::from_secs(secs(ENV_SPAWN_WAIT_SECS, 10));
+        timeouts.request = secs(ENV_REQUEST_TIMEOUT_SECS, timeouts.request);
+        let spawn_wait = secs(ENV_SPAWN_WAIT_SECS, Duration::from_secs(10));
+        let lock_wait = secs(
+            ENV_LOCK_WAIT_SECS,
+            Duration::from_secs(DEFAULT_LOCK_WAIT_SECS),
+        );
         Ok(Self {
             exe: std::env::current_exe().map_err(IpcError::Io)?,
             build_id: build_id()?,
             run_dir: private_run_dir(&base)?,
             timeouts,
-            lock_wait: Duration::from_secs(secs(ENV_LOCK_WAIT_SECS, DEFAULT_LOCK_WAIT_SECS)),
+            lock_wait,
             spawn_wait,
             child_env: Vec::new(),
         })
@@ -670,28 +669,58 @@ mod tests {
     }
 
     #[test]
-    fn request_limit_defaults_to_thirty_minutes_and_warns_on_a_bad_value() {
+    fn a_seconds_setting_is_bounded_and_warns_on_a_bad_value() {
+        let name = ENV_SPAWN_WAIT_SECS;
         let thirty_minutes = Duration::from_secs(1800);
-        assert_eq!(request_limit(None), (thirty_minutes, None));
         assert_eq!(
-            request_limit(Some("90".into())),
+            seconds_setting(name, None, thirty_minutes),
+            (thirty_minutes, None)
+        );
+        assert_eq!(
+            seconds_setting(name, Some("90".into()), thirty_minutes),
             (Duration::from_secs(90), None)
         );
         let week = Duration::from_secs(604_800);
-        assert_eq!(request_limit(Some("604800".into())), (week, None));
+        assert_eq!(
+            seconds_setting(name, Some("604800".into()), thirty_minutes),
+            (week, None)
+        );
         for huge in ["604801", "18446744073709551615"] {
-            let (limit, warning) = request_limit(Some(huge.into()));
+            let (limit, warning) = seconds_setting(name, Some(huge.into()), thirty_minutes);
             assert_eq!(limit, week, "{huge}");
             let warning = warning.unwrap_or_else(|| panic!("no warning for {huge}"));
-            assert!(warning.contains(ENV_REQUEST_TIMEOUT_SECS), "{warning}");
+            assert!(warning.contains(name), "{warning}");
             assert!(warning.contains("604800"), "{warning}");
         }
         for bad in ["0", "-1", "", "30m", "1.5", "18446744073709551616"] {
-            let (limit, warning) = request_limit(Some(bad.into()));
+            let (limit, warning) = seconds_setting(name, Some(bad.into()), thirty_minutes);
             assert_eq!(limit, thirty_minutes, "{bad:?}");
             let warning = warning.unwrap_or_else(|| panic!("no warning for {bad:?}"));
-            assert!(warning.contains(ENV_REQUEST_TIMEOUT_SECS), "{warning}");
+            assert!(warning.contains(name), "{warning}");
             assert!(warning.contains("1800"), "{warning}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callers_creating_the_run_dir_at_once_all_get_it() {
+        for _ in 0..50 {
+            let base = tempfile::tempdir().unwrap();
+            let start = std::sync::Barrier::new(16);
+            std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            private_run_dir(base.path())
+                        })
+                    })
+                    .collect();
+                for caller in callers {
+                    let dir = caller.join().unwrap().unwrap();
+                    lock_exclusive(&dir.join("spawn.lock"), Duration::from_secs(5)).unwrap();
+                }
+            });
         }
     }
 

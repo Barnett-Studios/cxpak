@@ -315,6 +315,39 @@ fn concurrent_sessions_share_one_server() {
 }
 
 #[test]
+fn sessions_starting_at_once_on_a_fresh_run_dir_share_one_server() {
+    for round in 0..3 {
+        let sb = Sandbox::new();
+        let mut sessions: Vec<_> = (0..12)
+            .map(|_| Session::start(sb.command("on"), &sb))
+            .collect();
+        for s in &mut sessions {
+            s.ready_response();
+        }
+        for s in &sessions {
+            let stderr = s.stderr();
+            assert!(!stderr.contains("in-process"), "round {round}: {stderr}");
+        }
+        assert_eq!(sb.servers_started(), 1, "log:\n{}", sb.log_text());
+    }
+}
+
+#[test]
+fn a_huge_spawn_wait_is_cut_and_the_session_still_shares_the_server() {
+    let sb = Sandbox::new();
+    let mut cmd = sb.command("on");
+    cmd.env("CXPAK_INDEX_SERVER_SPAWN_WAIT_SECS", "18446744073709551615");
+    let mut session = Session::start(cmd, &sb);
+    session.ready_response();
+    let stderr = session.stderr();
+    assert!(
+        stderr.contains("CXPAK_INDEX_SERVER_SPAWN_WAIT_SECS is at most 604800"),
+        "{stderr}"
+    );
+    assert_eq!(sb.servers_started(), 1, "stderr:\n{stderr}");
+}
+
+#[test]
 fn stale_socket_is_replaced() {
     let sb = Sandbox::new();
     let cfg = sb.client_config("60");
