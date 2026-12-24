@@ -3755,8 +3755,9 @@ fn parse_message(line: &str) -> Result<Value, Value> {
             "Batch requests are not supported",
         ));
     }
-    if message.get("id").is_none() && message.get("method").is_none() {
-        return Err(mcp_error_response(None, -32600, "Invalid request"));
+    if message.get("method").is_none() {
+        let id = message.get("id").cloned();
+        return Err(mcp_error_response(id, -32600, "Invalid request"));
     }
     Ok(message)
 }
@@ -8415,6 +8416,16 @@ mod tests {
             assert_eq!(reply["error"]["code"], -32600, "{reply}");
             assert!(reply["id"].is_null(), "{reply}");
         }
+    }
+
+    #[test]
+    fn a_message_with_an_id_and_no_method_is_an_invalid_request() {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":7}\n";
+        let mut output = Vec::new();
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |_| unreachable!()).unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert_eq!(reply["id"], 7, "{reply}");
     }
 
     #[test]

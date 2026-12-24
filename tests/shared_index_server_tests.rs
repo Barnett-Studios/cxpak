@@ -268,6 +268,43 @@ fn shared_response_is_byte_identical_to_in_process() {
 }
 
 #[test]
+fn the_skipped_credential_list_arrives_in_full_through_the_shared_server() {
+    const FILES: usize = 1500;
+    let sb = Sandbox::new();
+    let repo = sb.repo();
+    let git = git2::Repository::open(&repo).unwrap();
+    let mut index = git.index().unwrap();
+    for n in 0..FILES {
+        let rel = format!("keys/{n:0>90}/deploy_key");
+        std::fs::create_dir_all(repo.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(&rel), "x").unwrap();
+        index.add_path(Path::new(&rel)).unwrap();
+    }
+    index.write().unwrap();
+
+    let skipped = |switch: &str| {
+        let mut session = Session::start(sb.command(switch), &sb);
+        session.ready_response();
+        let response = session
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 99999, "method": "tools/call",
+                "params": {"name": "cxpak_insight",
+                           "arguments": {"op": "security_surface"}}}),
+            )
+            .expect("tools/call must answer in time");
+        let body: Value = serde_json::from_str(&Session::text_of(&response)).unwrap();
+        body["skipped_credential_files"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{response}"))
+            .clone()
+    };
+    let shared = skipped("on");
+    assert_eq!(sb.servers_started(), 1, "log:\n{}", sb.log_text());
+    assert_eq!(shared.len(), FILES);
+    assert_eq!(shared, skipped("off"));
+}
+
+#[test]
 fn opt_out_creates_no_socket_lock_or_child() {
     let sb = Sandbox::new();
     let mut s = Session::start(sb.command("off"), &sb);
