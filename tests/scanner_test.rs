@@ -300,6 +300,102 @@ fn credential_files_are_never_scanned() {
     );
 }
 
+/// `tests/fixtures/secret_file_names.txt` as (must be excluded, known gaps).
+fn secret_name_corpus() -> (Vec<&'static str>, Vec<&'static str>) {
+    let (excluded, gaps) = include_str!("fixtures/secret_file_names.txt")
+        .split_once("\n[known-gaps]\n")
+        .expect("corpus has a [known-gaps] section");
+    let names = |section: &'static str| {
+        section
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>()
+    };
+    (names(excluded), names(gaps))
+}
+
+/// The root and subfolder spellings of `name` that the scanner keeps. Each name gets its own
+/// repository, so case variants do not collide on a case-insensitive file system.
+fn scanned_spellings(name: &str) -> Vec<String> {
+    let nested = format!("sub/dir/{name}");
+    let tmp = repo_with(&[name, &nested]);
+    scanned_paths(tmp.path())
+}
+
+#[test]
+fn every_corpus_secret_name_is_excluded() {
+    let (excluded, _) = secret_name_corpus();
+    assert!(!excluded.is_empty(), "corpus is empty");
+    let leaked: Vec<String> = excluded.iter().flat_map(|n| scanned_spellings(n)).collect();
+    assert!(
+        leaked.is_empty(),
+        "secret file names reached the index: {leaked:#?}"
+    );
+}
+
+#[test]
+fn auth_json_is_excluded_at_the_repository_root_only() {
+    let ordinary = [
+        "i18n/de/auth.json",
+        "locales/en/auth.json",
+        "messages/fr/auth.json",
+        "src/auth.json",
+    ];
+    let tmp = repo_with(&[&["auth.json"][..], &ordinary].concat());
+    assert_eq!(scanned_paths(tmp.path()), ordinary);
+}
+
+/// (scan root, credential file below it): the pattern's folder is partly or wholly the root's.
+const IN_TOOL_FOLDER: &[(&str, &str)] = &[
+    (".kube", "config"),
+    (".dbeaver", "credentials-config.json"),
+    (".docker", "config.json"),
+    (".config", "composer/auth.json"),
+    (".aws/sso", "cache/0a1b.json"),
+    ("etc/kubernetes", "admin.conf"),
+];
+
+#[test]
+fn folder_patterns_hold_when_the_scan_root_is_inside_the_folder() {
+    for (folder, file) in IN_TOOL_FOLDER {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("real path").join(folder);
+        std::fs::create_dir_all(root.join(".git")).expect("create .git");
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).expect("create parent");
+        std::fs::write(root.join(file), "placeholder\n").expect("write fixture file");
+        std::fs::write(root.join("notes.txt"), "placeholder\n").expect("write fixture file");
+        assert_eq!(scanned_paths(&root), ["notes.txt"], "{folder}/{file}");
+    }
+}
+
+#[test]
+fn a_repository_below_a_tool_folder_name_keeps_its_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp
+        .path()
+        .canonicalize()
+        .expect("real path")
+        .join("containers/project");
+    std::fs::create_dir_all(root.join(".git")).expect("create .git");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/auth.json"), "{}\n").expect("write fixture file");
+    assert_eq!(scanned_paths(&root), ["src/auth.json"]);
+}
+
+#[test]
+fn every_known_gap_is_still_a_gap() {
+    let (_, gaps) = secret_name_corpus();
+    let closed: Vec<&str> = gaps
+        .into_iter()
+        .filter(|n| scanned_spellings(n).len() != 2)
+        .collect();
+    assert!(
+        closed.is_empty(),
+        "now excluded, move above [known-gaps]: {closed:#?}"
+    );
+}
+
 #[test]
 fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
     // The bound, and the reason this list is exact names rather than the `*secret*` /
@@ -315,6 +411,52 @@ fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
         "src/keyring.py",
         "src/env_loader.ts",
         "docs/secrets.md",
+        "src/credentials.rs",
+        "src/Credentials.java",
+        "docs/deploy_key.md",
+        "src/id_rsa_parser.go",
+        "src/ID_RSA_HELPER.RS",
+        "src/Keychain.swift",
+        "src/env.ts",
+        "src/config.env.ts",
+        "src/ssh_host_key.rs",
+        "src/key_properties.py",
+        "src/service_account.py",
+        "src/msal_token_cache.py",
+        "docs/client_secret.md",
+        "docs/tfstate.md",
+        "infra/variables.tf",
+        "infra/terraform.tfvars.example",
+        "src/private.rs",
+        "src/kdbx.rs",
+        "src/vault_pass.rs",
+        "docs/ovpn.md",
+        "config/wg.conf",
+        "config/config.json",
+        "config/settings.xml",
+        "src/kube/config",
+        "locales/hosts.yml",
+        "src/vault_token.rs",
+        "src/oauth_creds.ts",
+        "docs/auth.md",
+        "config/auth.yaml",
+        "config/apps.json",
+        "config/hosts.json",
+        "config/adc.json",
+        "data/credentials.db",
+        "data/connections.toml",
+        "data/cache/0a1b.json",
+        "k8s/scheduler.conf",
+        "k8s/kubelet.conf",
+        "src/local.settings.ts",
+        "src/pkcs12.rs",
+        "infra/variables.tf.json",
+        "deploy/kubernetes/admin.conf",
+        "deploy/kubernetes/scheduler.conf",
+        "config/credentials-config.json",
+        "config/SiteManager.xml",
+        "data/recentservers.xml",
+        "composer/auth.json",
     ];
     let tmp = repo_with(&sources);
     let scanned = scanned_paths(tmp.path());
