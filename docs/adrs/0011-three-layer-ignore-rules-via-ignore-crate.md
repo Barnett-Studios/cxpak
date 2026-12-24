@@ -65,7 +65,8 @@ differently:
    `tests/fixtures/secret_file_names.txt` is the independent measure of its coverage: names taken
    from tool documentation, plus the known gaps and why each stays visible. Accepted costs:
    `*.env` also hides files such as `sample.env` and `versions.env`, `*.tfvars` hides committed
-   variable files, and `auth.json` hides a translation namespace of that name.
+   variable files. `auth.json` is excluded at the root and in the tool folders that keep one, so a
+   translation file of that name stays visible.
 3. **Tool caches** — `.mypy_cache`, `.pytest_cache`, `.tox`, `.terraform` and kin. Reachable only
    since `hidden(false)`; while dotfiles were skipped wholesale these cost nothing.
 

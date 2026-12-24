@@ -335,6 +335,18 @@ fn every_corpus_secret_name_is_excluded() {
 }
 
 #[test]
+fn auth_json_is_excluded_at_the_repository_root_only() {
+    let ordinary = [
+        "i18n/de/auth.json",
+        "locales/en/auth.json",
+        "messages/fr/auth.json",
+        "src/auth.json",
+    ];
+    let tmp = repo_with(&[&["auth.json"][..], &ordinary].concat());
+    assert_eq!(scanned_paths(tmp.path()), ordinary);
+}
+
+#[test]
 fn every_known_gap_is_still_a_gap() {
     let (_, gaps) = secret_name_corpus();
     let closed: Vec<&str> = gaps
@@ -402,6 +414,12 @@ fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
         "src/local.settings.ts",
         "src/pkcs12.rs",
         "infra/variables.tf.json",
+        "deploy/kubernetes/admin.conf",
+        "deploy/kubernetes/scheduler.conf",
+        "config/credentials-config.json",
+        "config/SiteManager.xml",
+        "data/recentservers.xml",
+        "composer/auth.json",
     ];
     let tmp = repo_with(&sources);
     let scanned = scanned_paths(tmp.path());
