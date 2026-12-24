@@ -241,6 +241,25 @@ async fn hover_judges_a_differently_cased_name_by_the_file_it_opens() {
     assert!(!hovers(&service, uri(&root, ".ENV")).await);
 }
 
+#[tokio::test]
+async fn hover_judges_capitals_under_non_ascii_folders() {
+    let (_dir, root) = workspace();
+    let denied = [
+        "données/秘密/CREDENTIALS.JSON",
+        "données/秘密/.Docker/Config.json",
+    ];
+    for rel in denied {
+        write(&root, rel, PROBE);
+    }
+    write(&root, "données/秘密/notes.txt", PROBE);
+    let (service, _) = serve(&root);
+
+    assert!(hovers(&service, uri(&root, "données/秘密/notes.txt")).await);
+    for rel in denied {
+        assert!(!hovers(&service, uri(&root, rel)).await, "{rel} was read");
+    }
+}
+
 #[test]
 fn lsp_diff_omits_credential_files() {
     let (_dir, root) = workspace();

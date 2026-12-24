@@ -203,6 +203,22 @@ fn mcp_diff_omits_credential_files() {
     assert!(!text.contains(SECRET), "{text}");
 }
 
+#[test]
+fn mcp_diff_omits_a_capitalised_name_under_non_ascii_folders() {
+    let (_dir, root, repo) = repo();
+    write(&root, "src/lib.rs", "pub fn first_name() {}\n");
+    commit_all(&repo);
+    write(&root, "données/秘密/SECRETS.YML", &secret_body("capitals"));
+    write(&root, "src/lib.rs", "pub fn second_name() {}\n");
+    stage_all(&repo);
+
+    let text = mcp(&root, "cxpak_diff", json!({ "review": true }));
+    let result: Value = serde_json::from_str(&text).unwrap();
+
+    assert_eq!(result["review"]["changed_paths"], json!(["src/lib.rs"]));
+    assert!(!text.contains(SECRET), "{text}");
+}
+
 #[tokio::test]
 async fn http_diff_omits_credential_files() {
     let (_dir, root) = changed_repo();

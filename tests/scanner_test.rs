@@ -387,6 +387,21 @@ fn ordinary_source_that_merely_mentions_secrets_is_still_scanned() {
         "config/settings.xml",
         "src/kube/config",
         "locales/hosts.yml",
+        "src/vault_token.rs",
+        "src/oauth_creds.ts",
+        "docs/auth.md",
+        "config/auth.yaml",
+        "config/apps.json",
+        "config/hosts.json",
+        "config/adc.json",
+        "data/credentials.db",
+        "data/connections.toml",
+        "data/cache/0a1b.json",
+        "k8s/scheduler.conf",
+        "k8s/kubelet.conf",
+        "src/local.settings.ts",
+        "src/pkcs12.rs",
+        "infra/variables.tf.json",
     ];
     let tmp = repo_with(&sources);
     let scanned = scanned_paths(tmp.path());

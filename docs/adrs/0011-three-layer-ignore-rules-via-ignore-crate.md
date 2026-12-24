@@ -63,7 +63,9 @@ differently:
    (`src/scanner/defaults.rs`), judges files only, never directories, ignores case, and
    qualifies a name by its tool's folder where the name alone is ordinary (`.docker/config.json`).
    `tests/fixtures/secret_file_names.txt` is the independent measure of its coverage: names taken
-   from tool documentation, plus the known gaps and why each stays visible.
+   from tool documentation, plus the known gaps and why each stays visible. Accepted costs:
+   `*.env` also hides files such as `sample.env` and `versions.env`, `*.tfvars` hides committed
+   variable files, and `auth.json` hides a translation namespace of that name.
 3. **Tool caches** — `.mypy_cache`, `.pytest_cache`, `.tox`, `.terraform` and kin. Reachable only
    since `hidden(false)`; while dotfiles were skipped wholesale these cost nothing.
 
