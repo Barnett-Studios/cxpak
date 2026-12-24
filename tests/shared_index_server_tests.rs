@@ -151,6 +151,18 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// Returns once nothing accepts connections at `sock` any more.
+fn wait_until_refused(sock: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match std::os::unix::net::UnixStream::connect(sock) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            other => assert!(Instant::now() < deadline, "still listening: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A real `serve --mcp` stdio session.
 struct Session {
     child: Child,
@@ -417,8 +429,13 @@ fn killing_the_server_mid_session_is_an_error_and_the_next_call_uses_a_new_one()
         .server_pids()
         .first()
         .unwrap_or_else(|| panic!("stderr:\n{}\nlog:\n{}", s.stderr(), sb.log_text()));
+    let cfg = sb.client_config("60");
+    let root = sb.repo().canonicalize().unwrap();
+    let sock = paths_for(&cfg.run_dir, &root, &cfg.build_id).unwrap().sock;
     // SAFETY: SIGKILL to the server pid read from this sandbox's pid file.
     unsafe { libc::kill(pid, libc::SIGKILL) };
+    // The signal is delivered later than the call returns, and until then the server can answer.
+    wait_until_refused(&sock);
     let start = Instant::now();
     let first_after = s.call_node();
     assert!(start.elapsed() < Duration::from_secs(60), "client hung");
