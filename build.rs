@@ -1,57 +1,69 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+#[path = "src/parser/grammar_hash.rs"]
+mod grammar_hash;
 
-fn main() {
-    // Re-run whenever Cargo.lock changes so the grammar hash stays in sync.
+use std::io;
+use std::path::{Path, PathBuf};
+
+const MARKDOWN_SRC: &str = "vendor/tree-sitter-markdown-updated/src";
+const SCSS_SRC: &str = "vendor/tree-sitter-scss/src";
+
+fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=src/parser/grammar_hash.rs");
 
-    let grammar_hash = compute_grammar_hash();
-    println!("cargo:rustc-env=CXPAK_GRAMMAR_HASH={grammar_hash}");
+    let mut sources: Vec<PathBuf> = Vec::new();
+    for dir in [MARKDOWN_SRC, SCSS_SRC] {
+        sources.extend(grammar_hash::source_files(Path::new(dir))?);
+    }
+    for path in &sources {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
+    let hash = grammar_hash::grammar_hash(&lock, &sources)?;
+    println!("cargo:rustc-env=CXPAK_GRAMMAR_HASH={hash}");
+
+    if std::env::var_os("CARGO_FEATURE_LANG_MARKDOWN").is_some() {
+        build_markdown(Path::new(MARKDOWN_SRC));
+    }
+    if std::env::var_os("CARGO_FEATURE_LANG_SCSS").is_some() {
+        build_scss(Path::new(SCSS_SRC));
+    }
+    Ok(())
 }
 
-/// Read Cargo.lock, extract the version strings of all `tree-sitter-*` crates,
-/// sort them for stability, concatenate, and hash with DefaultHasher.
-fn compute_grammar_hash() -> u64 {
-    let lock_content = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
+/// The parser is compiled first: it references symbols the scanner defines.
+fn build_markdown(src_dir: &Path) {
+    cc::Build::new()
+        .include(src_dir)
+        .flag_if_supported("-Wno-unused-parameter")
+        .flag_if_supported("-Wno-unused-but-set-variable")
+        .flag_if_supported("-Wno-trigraphs")
+        .file(src_dir.join("parser.c"))
+        .compile("tree-sitter-markdown-parser");
 
-    // Collect (name, version) pairs for tree-sitter-* packages.
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut current_version: Option<String> = None;
-
-    for line in lock_content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[[package]]" {
-            // Flush previous entry
-            if let (Some(name), Some(version)) = (current_name.take(), current_version.take()) {
-                if name.starts_with("tree-sitter") {
-                    entries.push((name, version));
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("name = ") {
-            current_name = Some(rest.trim_matches('"').to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("version = ") {
-            current_version = Some(rest.trim_matches('"').to_string());
-        }
+    let mut scanner = cc::Build::new();
+    scanner
+        .cpp(true)
+        .include(src_dir)
+        .define("TREE_SITTER_MARKDOWN_AVOID_CRASH", None)
+        .flag_if_supported("-Wno-unused-parameter")
+        .flag_if_supported("-Wno-unused-but-set-variable");
+    // Prints the serialized state size per external token.
+    if std::env::var_os("TREE_SITTER_MARKDOWN_REPORT_SIZE").is_some() {
+        scanner.define("TREE_SITTER_MARKDOWN_REPORT_SIZE", None);
     }
-    // Flush final entry
-    if let (Some(name), Some(version)) = (current_name, current_version) {
-        if name.starts_with("tree-sitter") {
-            entries.push((name, version));
-        }
-    }
+    println!("cargo:rerun-if-env-changed=TREE_SITTER_MARKDOWN_REPORT_SIZE");
+    scanner
+        .file(src_dir.join("scanner.cc"))
+        .compile("tree-sitter-markdown-scanner");
+}
 
-    if entries.is_empty() {
-        return 0;
-    }
-
-    // Sort for deterministic ordering regardless of lock file ordering.
-    entries.sort();
-
-    // Concatenate and hash.
-    let combined: String = entries.iter().map(|(n, v)| format!("{n}={v};")).collect();
-
-    let mut hasher = DefaultHasher::new();
-    combined.hash(&mut hasher);
-    hasher.finish()
+fn build_scss(src_dir: &Path) {
+    cc::Build::new()
+        .flag_if_supported("-Wno-unused-parameter")
+        .std("c11")
+        .include(src_dir)
+        .file(src_dir.join("parser.c"))
+        .file(src_dir.join("scanner.c"))
+        .compile("tree-sitter-scss");
 }

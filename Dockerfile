@@ -29,8 +29,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 # assets/ must be present because src/ embeds it via include_str! at compile time.
-# vendor/ carries the patched grammars named by [patch.crates-io] in Cargo.toml;
-# without it `cargo build` cannot resolve the manifest.
+# vendor/ carries the grammar sources build.rs compiles and the crate named by
+# [patch.crates-io] in Cargo.toml.
 # benches/ is needed only to PARSE the manifest: the [[bench]] block names
 # indexing.rs explicitly, and a manifest that names a missing file fails before
 # a line of code is compiled. `cargo build --release` never compiles it.
