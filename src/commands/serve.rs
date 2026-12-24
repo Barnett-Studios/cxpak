@@ -3670,8 +3670,14 @@ pub(crate) fn indexing_status_for(request: &Value) -> Value {
     mcp_tool_status(request.get("id").cloned(), &NotReady::Indexing)
 }
 
-/// How many lines the stdin thread holds for the loop, and the loop holds behind a running call.
-const MAX_WAITING_LINES: usize = 32;
+/// How many lines the stdin thread reads ahead of the loop.
+const INPUT_BUFFER_LINES: usize = 32;
+
+/// How many lines the loop holds behind a running call.
+const MAX_WAITING_LINES: usize = 4096;
+
+/// How much text those lines hold together.
+const MAX_WAITING_BYTES: usize = 16 * 1024 * 1024;
 
 /// How often a running call is interrupted to read the input while none arrives.
 const PING_POLL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -3701,7 +3707,7 @@ fn read_lines(
 fn mcp_process_loop(
     tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_WAITING_LINES);
+    let (tx, rx) = std::sync::mpsc::sync_channel(INPUT_BUFFER_LINES);
     std::thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), tx));
     mcp_dispatch_loop(rx, &mut std::io::stdout().lock(), tools_call)
 }
@@ -3713,7 +3719,7 @@ pub(crate) fn mcp_stdio_loop_backend(
     tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_WAITING_LINES);
+        let (tx, rx) = std::sync::mpsc::sync_channel(INPUT_BUFFER_LINES);
         scope.spawn(move || read_lines(reader, tx));
         mcp_dispatch_loop(rx, writer, tools_call)
     })
@@ -3725,22 +3731,75 @@ fn write_message(writer: &mut impl std::io::Write, message: &Value) -> std::io::
     writer.flush()
 }
 
-/// What to do now with a line that arrives during a call: the answer to write at once, or `None`
-/// to let it wait. A `ping` is always answered. With [`MAX_WAITING_LINES`] already waiting, a
-/// request is refused and anything else that needs no answer is dropped.
+/// A message without an id, which gets no reply.
+fn is_notification(message: &Value) -> bool {
+    message.get("id").is_none() && message.get("method").is_some()
+}
+
+/// The message on `line`, or the error reply that a line without one gets.
+fn parse_message(line: &str) -> Result<Value, Value> {
+    let message: Value = serde_json::from_str(line)
+        .map_err(|e| mcp_error_response(None, -32700, &format!("Parse error: {e}")))?;
+    // JSON-RPC batches are not part of the MCP spec.
+    if message.is_array() {
+        return Err(mcp_error_response(
+            None,
+            -32600,
+            "Batch requests are not supported",
+        ));
+    }
+    Ok(message)
+}
+
+/// What to do now with a line that arrives during a call: `None` lets it wait, `Some` takes it,
+/// with the reply to write at once if it gets one. A `ping` is always answered. When the waiting
+/// lines are `full`, every other line that is due a reply gets an error.
 fn answer_during_call(line: &str, full: bool) -> Option<Option<Value>> {
-    let request = serde_json::from_str::<Value>(line).ok();
-    let id = request.as_ref().and_then(|r| r.get("id")).cloned();
-    if request.as_ref().is_some_and(|r| r["method"] == "ping") {
+    if line.is_empty() {
+        return Some(None);
+    }
+    let message = match parse_message(line) {
+        Ok(message) => message,
+        Err(error) => return full.then_some(Some(error)),
+    };
+    if is_notification(&message) {
+        return Some(None);
+    }
+    let id = message.get("id").cloned();
+    if message["method"] == "ping" {
         return Some(Some(mcp_response(id, json!({}))));
     }
-    if !full {
-        return None;
+    full.then(|| {
+        let refusal = format!(
+            "Too many requests are waiting (limit {MAX_WAITING_LINES} lines or \
+             {MAX_WAITING_BYTES} bytes of text); wait for answers before sending more"
+        );
+        Some(mcp_error_response(id, -32000, &refusal))
+    })
+}
+
+/// The lines that wait for the running call to end.
+#[derive(Default)]
+struct Waiting {
+    lines: std::collections::VecDeque<std::io::Result<String>>,
+    bytes: usize,
+}
+
+impl Waiting {
+    fn full_for(&self, line: &str) -> bool {
+        self.lines.len() >= MAX_WAITING_LINES || self.bytes + line.len() > MAX_WAITING_BYTES
     }
-    let refusal = format!(
-        "Too many calls are waiting (limit {MAX_WAITING_LINES}); send this one again later"
-    );
-    Some(id.map(|id| mcp_error_response(Some(id), -32000, &refusal)))
+
+    fn push(&mut self, line: std::io::Result<String>) {
+        self.bytes += line.as_ref().map_or(0, String::len);
+        self.lines.push_back(line);
+    }
+
+    fn pop(&mut self) -> Option<std::io::Result<String>> {
+        let line = self.lines.pop_front()?;
+        self.bytes -= line.as_ref().map_or(0, String::len);
+        Some(line)
+    }
 }
 
 /// Run one tool call while answering the lines that arrive meanwhile, as
@@ -3749,7 +3808,7 @@ fn call_answering_pings(
     request: &Value,
     tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
     lines: &Lines,
-    waiting: &mut std::collections::VecDeque<std::io::Result<String>>,
+    waiting: &mut Waiting,
     writer: &mut impl std::io::Write,
 ) -> std::io::Result<Value> {
     use std::sync::mpsc::RecvTimeoutError;
@@ -3766,13 +3825,16 @@ fn call_answering_pings(
         while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(pause) {
             pause = PING_POLL;
             // Capped so that a steady stream of input cannot keep the finished call unnoticed.
-            for line in lines.try_iter().take(MAX_WAITING_LINES) {
+            for line in lines.try_iter().take(INPUT_BUFFER_LINES) {
                 pause = BUSY_POLL;
-                let full = waiting.len() >= MAX_WAITING_LINES;
-                match line.as_ref().ok().and_then(|l| answer_during_call(l, full)) {
+                let answer = line
+                    .as_ref()
+                    .ok()
+                    .and_then(|l| answer_during_call(l, waiting.full_for(l)));
+                match answer {
                     Some(Some(answer)) => write_message(writer, &answer)?,
                     Some(None) => {}
-                    None => waiting.push_back(line),
+                    None => waiting.push(line),
                 }
             }
         }
@@ -3785,44 +3847,28 @@ fn call_answering_pings(
 /// The JSON-RPC loop with the `tools/call` backend injected. `initialize`, `ping`, `tools/list`,
 /// notifications and parse errors are answered here; `tools_call` receives each `tools/call`
 /// request and returns the complete JSON-RPC response. Calls run one at a time, in order; a
-/// `ping` is answered while one runs, and only [`MAX_WAITING_LINES`] requests wait behind it.
+/// `ping` is answered while one runs. At most [`MAX_WAITING_LINES`] lines, with at most
+/// [`MAX_WAITING_BYTES`] of text, wait behind it.
 fn mcp_dispatch_loop(
     lines: Lines,
     writer: &mut impl std::io::Write,
     tools_call: &mut (dyn FnMut(&Value) -> Value + Send),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut waiting = std::collections::VecDeque::new();
-    while let Some(line) = waiting.pop_front().or_else(|| lines.recv().ok()) {
+    let mut waiting = Waiting::default();
+    while let Some(line) = waiting.pop().or_else(|| lines.recv().ok()) {
         let line = line?;
         if line.is_empty() {
             continue;
         }
 
-        let request: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {"code": -32700, "message": format!("Parse error: {e}")}
-                });
-                serde_json::to_writer(&mut *writer, &err)?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
+        let request = match parse_message(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                write_message(writer, &error)?;
                 continue;
             }
         };
-
-        // Reject JSON-RPC batch requests (arrays): not supported per MCP spec.
-        if request.is_array() {
-            let err = json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32600, "message": "Batch requests are not supported"}
-            });
-            serde_json::to_writer(&mut *writer, &err)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
+        if is_notification(&request) {
             continue;
         }
 
@@ -3843,7 +3889,6 @@ fn mcp_dispatch_loop(
                     }
                 }),
             ),
-            "notifications/initialized" => continue, // no response for notifications
             // Base protocol utility (MCP 2024-11-05): "the receiver MUST
             // respond promptly with an empty response" — not capability-
             // gated, unlike tools/resources/prompts. cxpak#110 / cxpak#116.
@@ -3864,9 +3909,7 @@ fn mcp_dispatch_loop(
             _ => mcp_error_response(id, -32601, "Method not found"),
         };
 
-        serde_json::to_writer(&mut *writer, &response)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        write_message(writer, &response)?;
     }
 
     Ok(())
@@ -8245,64 +8288,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_ping_behind_many_waiting_calls_is_answered_and_the_excess_calls_are_refused() {
-        let mut input: String = (0..40)
-            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
-            .collect();
-        input.push_str("{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\"}\n");
+    fn call_line(id: usize) -> String {
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n")
+    }
+
+    const LAST_PING: &str = "{\"jsonrpc\":\"2.0\",\"id\":999999,\"method\":\"ping\"}\n";
+
+    /// Runs `input` with the first call held until [`LAST_PING`] is answered, or for 20 s.
+    fn run_behind_a_held_call(input: &str) -> Vec<Value> {
         let output = SharedOutput::default();
         let watched = output.clone();
-        let mut pinged_during_first = None;
+        let mut held = None;
         mcp_stdio_loop_backend(input.as_bytes(), &mut output.clone(), &mut |request| {
-            if pinged_during_first.is_none() {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                let ponged = || watched.messages().iter().any(|m| m["id"] == 999);
+            if held.is_none() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let ponged = || watched.messages().iter().any(|m| m["id"] == 999999);
                 while !ponged() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                pinged_during_first = Some(ponged());
+                held = Some(ponged());
             }
             mcp_tool_result(request.get("id").cloned(), "done")
         })
         .unwrap();
-        assert_eq!(pinged_during_first, Some(true));
-        let messages = output.messages();
-        let ids = |refused: bool| -> Vec<u64> {
-            messages
-                .iter()
-                .filter(|m| m["id"] != 999 && m["error"].is_object() == refused)
-                .map(|m| m["id"].as_u64().unwrap())
-                .collect()
-        };
-        assert_eq!(ids(false), (0..=32).collect::<Vec<_>>());
-        assert_eq!(ids(true), (33..40).collect::<Vec<_>>());
-        for refused in messages.iter().filter(|m| m["error"].is_object()) {
-            let message = refused["error"]["message"].as_str().unwrap();
-            assert!(message.contains("Too many calls are waiting"), "{message}");
-        }
+        assert_eq!(held, Some(true), "ping answered during the call");
+        output.messages()
+    }
+
+    fn answered(messages: &[Value]) -> Vec<u64> {
+        messages
+            .iter()
+            .filter(|m| m["id"] != 999999 && m["result"].is_object())
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn refused(messages: &[Value]) -> Vec<u64> {
+        messages
+            .iter()
+            .filter(|m| m["error"]["code"] == -32000)
+            .map(|m| {
+                let text = m["error"]["message"].as_str().unwrap();
+                assert!(text.contains("Too many requests are waiting"), "{text}");
+                assert!(text.contains("wait for answers"), "{text}");
+                m["id"].as_u64().unwrap()
+            })
+            .collect()
     }
 
     #[test]
-    fn lines_waiting_behind_a_call_are_bounded() {
-        let input: String = (0..500)
-            .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\"}}\n"))
-            .collect();
-        let output = SharedOutput::default();
-        let watched = output.clone();
-        let mut ran = 0;
-        mcp_stdio_loop_backend(input.as_bytes(), &mut output.clone(), &mut |request| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while ran == 0 && watched.messages().len() < 467 && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+    fn past_the_line_limit_every_line_due_a_reply_gets_exactly_one() {
+        let mut input: String = (0..4100).map(call_line).collect();
+        input.push_str("{oops\n[1]\n\n");
+        input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}\n");
+        input.push_str(LAST_PING);
+        let messages = run_behind_a_held_call(&input);
+        assert_eq!(answered(&messages), (0..=4096).collect::<Vec<_>>());
+        assert_eq!(refused(&messages), [4097, 4098, 4099]);
+        for code in [-32700, -32600] {
+            let errors: Vec<_> = messages
+                .iter()
+                .filter(|m| m["error"]["code"] == code)
+                .collect();
+            assert_eq!(errors.len(), 1, "{code}");
+            assert!(errors[0]["id"].is_null(), "{code}");
+        }
+        assert_eq!(messages.len(), 4097 + 3 + 2 + 1);
+    }
+
+    #[test]
+    fn waiting_text_is_bounded() {
+        let mebibyte = |id: usize| {
+            let line = call_line(id);
+            let pad = " ".repeat((1 << 20) - (line.len() - 1));
+            format!("{}{pad}\n", line.trim_end())
+        };
+        let mut input: String = (0..19).map(mebibyte).collect();
+        input.push_str(LAST_PING);
+        let messages = run_behind_a_held_call(&input);
+        assert_eq!(answered(&messages), (0..=16).collect::<Vec<_>>());
+        assert_eq!(refused(&messages), [17, 18]);
+    }
+
+    #[test]
+    fn five_hundred_calls_sent_at_once_are_all_answered_in_order() {
+        let input: String = (0..500).map(call_line).collect();
+        let mut output = Vec::new();
+        let mut first = true;
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |request| {
+            if std::mem::take(&mut first) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            ran += 1;
             mcp_tool_result(request.get("id").cloned(), "done")
         })
         .unwrap();
-        assert_eq!(ran, 33, "calls held and run");
-        assert_eq!(output.messages().len(), 500);
+        let messages: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(answered(&messages), (0..500).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_notification_gets_no_reply() {
+        let input = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}\n";
+        let mut output = Vec::new();
+        mcp_stdio_loop_backend(input.as_bytes(), &mut output, &mut |_| unreachable!()).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), "");
     }
 
     #[test]
