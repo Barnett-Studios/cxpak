@@ -1074,7 +1074,7 @@ fn republish_conventions_clones_when_a_reader_holds_the_index() {
 }
 
 /// Start the build on a repo with a pending conventions republish, then the
-/// MCP watcher, and wait until the watcher has run past its seed.
+/// MCP watcher.
 fn started_watcher(
     root: &Path,
 ) -> (
@@ -1104,52 +1104,178 @@ fn poll_until(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// Long enough for the watcher to have left its seed wait and be blocked in
-/// its first debounce poll.
-const WATCHER_SETTLE: Duration = Duration::from_millis(1500);
+/// Longest a published edit may take: the watcher's liveness limit plus room
+/// for the debounce cap and a rebuild of a tiny repo on a loaded machine.
+const PUBLISH_BOUND: Duration = Duration::from_secs(60);
+
+/// Write one file once and wait for the watcher to publish it.
+fn publish_edit(root: &Path, cell: &SharedReadiness) -> bool {
+    std::fs::write(root.join("src/c.rs"), "pub fn landed() {}\n").unwrap();
+    poll_until(PUBLISH_BOUND, || holds(cell, "src/c.rs"))
+}
+
+fn holds(cell: &SharedReadiness, rel: &str) -> bool {
+    content_of(cell, rel).is_some()
+}
+
+fn content_of(cell: &SharedReadiness, rel: &str) -> Option<String> {
+    queryable_index_of(cell)?
+        .files
+        .iter()
+        .find(|f| f.relative_path == rel)
+        .map(|f| f.content.clone())
+}
+
+/// Write `path` until `witness` reports an event for it, giving up where the
+/// backend delivers nothing at all.
+fn write_seen(witness: &FileWatcher, path: &Path, content: &str) {
+    poll_until(Duration::from_secs(10), || {
+        std::fs::write(path, content).unwrap();
+        witness
+            .recv_timeout(Duration::from_millis(500))
+            .is_some_and(|c| c.path().file_name() == path.file_name())
+    });
+}
+
+/// Every change here is made, and where the backend delivers events also
+/// reported to a second watcher, before the server's watcher exists.
+#[test]
+fn watcher_catches_up_on_changes_made_before_it_registered() {
+    let dir = history_repo();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join(".gitignore"), ".cxpak/\nsrc/ignored.rs\n").unwrap();
+    build_index_reported(&root, None).unwrap();
+    let cell = readiness_of(IndexReadiness::Building);
+    spawn_mcp_index_build(&root, Arc::clone(&cell))
+        .join()
+        .unwrap();
+
+    let same_size = content_of(&cell, "src/a.rs")
+        .unwrap()
+        .replace("helper", "halper");
+    let expected = same_size.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let edited = root.clone();
+    let handle = spawn_mcp_watcher_hooked(
+        &root,
+        Arc::clone(&cell),
+        Arc::clone(&shutdown),
+        move || {
+            let witness = FileWatcher::new(&edited).unwrap();
+            let a = edited.join("src/a.rs");
+            let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+            write_seen(&witness, &a, &same_size);
+            std::fs::File::options()
+                .write(true)
+                .open(&a)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            std::fs::remove_file(edited.join("src/b.rs")).unwrap();
+            std::fs::write(edited.join("src/ignored.rs"), "pub fn no() {}\n").unwrap();
+            write_seen(&witness, &edited.join("src/new.rs"), "pub fn new() {}\n");
+        },
+        |_| {},
+    );
+
+    let landed = poll_until(PUBLISH_BOUND, || {
+        holds(&cell, "src/new.rs")
+            && !holds(&cell, "src/b.rs")
+            && content_of(&cell, "src/a.rs").as_ref() == Some(&expected)
+    });
+    let ignored = holds(&cell, "src/ignored.rs");
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    assert!(landed, "changes made before registration must be published");
+    assert!(!ignored, "an ignored file stays out of the index");
+}
+
+#[test]
+fn catch_up_finds_nothing_in_an_unchanged_repository() {
+    let dir = history_repo();
+    let root = dir.path();
+    std::fs::write(root.join("notes.md"), "---\ntitle: t\n---\nbody\n").unwrap();
+    std::fs::write(root.join("blob.dat"), [0xff_u8, 0xfe, 0x00]).unwrap();
+    build_index_reported(root, None).unwrap();
+    let (warm, _) = build_index_reported(root, None).unwrap();
+
+    assert!(changes_since_index(&warm, root).is_empty());
+}
+
+#[test]
+fn the_probe_is_removed_when_probing_ends() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let watcher = FileWatcher::new(dir.path()).unwrap();
+    let mut catch_up = CatchUp::new();
+    catch_up.registered = std::time::Instant::now()
+        .checked_sub(WATCHER_PROBE_LIMIT)
+        .unwrap();
+
+    catch_up.due(&watcher);
+
+    let probes = std::fs::read_dir(dir.path().join(".cxpak"))
+        .unwrap()
+        .count();
+    assert_eq!(probes, 0);
+}
+
+#[test]
+fn watcher_rescan_message_rebuilds_the_index() {
+    let dir = history_repo();
+    let cell = readiness_of(IndexReadiness::Building);
+    spawn_mcp_index_build(dir.path(), Arc::clone(&cell))
+        .join()
+        .unwrap();
+    let seed = Arc::downgrade(&queryable_index_of(&cell).unwrap());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_mcp_watcher_hooked(
+        dir.path(),
+        Arc::clone(&cell),
+        Arc::clone(&shutdown),
+        || {},
+        |watcher| {
+            let rescan =
+                notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            watcher.inject(Ok(rescan));
+        },
+    );
+
+    let rebuilt = poll_until(PUBLISH_BOUND, || {
+        seed.strong_count() == 0 && holds(&cell, "src/a.rs")
+    });
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    assert!(rebuilt, "a rescan message must replace the index");
+}
 
 #[test]
 fn watcher_seed_does_not_pin_the_published_index() {
     let dir = history_repo();
     let (cell, shutdown, handle) = started_watcher(dir.path());
+    let seed = Arc::downgrade(&queryable_index_of(&cell).expect("seeded index"));
 
-    std::thread::sleep(WATCHER_SETTLE);
-    let count = cell_strong_count(&cell);
+    let landed = publish_edit(dir.path(), &cell);
+    let released = poll_until(PUBLISH_BOUND, || {
+        seed.strong_count() == 0 && cell_strong_count(&cell) == Some(1)
+    });
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
-    assert_eq!(
-        count,
-        Some(1),
-        "no tool call in flight: the cell must hold the only strong ref"
+    assert!(landed, "the watcher edit must be published to the cell");
+    assert!(
+        released,
+        "no tool call in flight: the seed must be freed and the cell hold the only strong ref"
     );
 }
 
 #[test]
 fn watcher_edit_after_republish_still_lands() {
     let dir = history_repo();
-    let root = dir.path();
-    let (cell, shutdown, handle) = started_watcher(root);
-    std::thread::sleep(WATCHER_SETTLE);
+    let (cell, shutdown, handle) = started_watcher(dir.path());
 
-    let has = |rel: &str| {
-        ready_base_of(&cell).is_some_and(|idx| idx.files.iter().any(|f| f.relative_path == rel))
-    };
-    let mut writes = 0;
-    let landed = poll_until(Duration::from_secs(30), || {
-        if writes % 10 == 0 {
-            std::fs::write(
-                root.join("src/c.rs"),
-                format!("pub fn landed() -> i32 {{\n    {writes}\n}}\n"),
-            )
-            .unwrap();
-        }
-        writes += 1;
-        has("src/c.rs")
-    });
-    let settled = poll_until(Duration::from_secs(5), || {
-        cell_strong_count(&cell) == Some(1)
-    });
-    let kept = has("src/a.rs");
+    let landed = publish_edit(dir.path(), &cell);
+    let kept = queryable_index_of(&cell)
+        .is_some_and(|idx| idx.files.iter().any(|f| f.relative_path == "src/a.rs"));
+    let settled = poll_until(PUBLISH_BOUND, || cell_strong_count(&cell) == Some(1));
     shutdown.store(true, Ordering::Relaxed);
     handle.join().unwrap();
     assert!(landed, "the watcher edit must be published to the cell");

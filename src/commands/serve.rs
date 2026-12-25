@@ -5,7 +5,7 @@ use crate::context_quality::annotation::{annotate_file, AnnotationContext};
 use crate::context_quality::degradation::{allocate_with_degradation, FileRole};
 use crate::context_quality::expansion::{expand_query, Domain};
 use crate::core_graph::conventions::ConventionsStatus;
-use crate::daemon::watcher::FileWatcher;
+use crate::daemon::watcher::{FileChange, FileWatcher};
 use crate::index::CodebaseIndex;
 use crate::intelligence::api_surface::extract_api_surface;
 use crate::intelligence::call_graph::CallSites;
@@ -1816,7 +1816,17 @@ pub fn run(
         // non-noise events were dropped, take_overflow() returns true and we
         // rebuild the index from scratch (build_index) rather than trusting the
         // lossy delta, swapping the fresh index into the shared handle.
+        let mut catch_up = CatchUp::new();
         loop {
+            if catch_up.due(&watcher) {
+                let base = match watcher_index.read() {
+                    Ok(g) => Arc::clone(&g),
+                    Err(p) => Arc::clone(&p.into_inner()),
+                };
+                let missed = changes_since_index(&base, &watcher_path);
+                drop(base);
+                process_watcher_changes(&missed, &watcher_path, &watcher_index);
+            }
             let changes =
                 watcher.collect_debounced(Duration::from_secs(1), Duration::from_millis(400));
             if watcher.take_overflow() {
@@ -3394,6 +3404,101 @@ fn classify_watcher_wait(state: &IndexReadiness) -> WatcherWait {
 /// the full build.
 const WATCHER_WAIT_POLL: Duration = Duration::from_millis(100);
 
+/// How long a new watcher may stay silent before the catch-up runs without it.
+const WATCHER_LIVE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long a silent watcher keeps being probed.
+const WATCHER_PROBE_LIMIT: Duration = Duration::from_secs(300);
+
+/// When to compare the index with the disk after a watcher is registered: once
+/// it delivers events, and before that if it stays silent. Edits made before
+/// delivery starts are found by the comparison, later ones by the watcher.
+struct CatchUp {
+    registered: std::time::Instant,
+    ran_silent: bool,
+    done: bool,
+}
+
+impl CatchUp {
+    fn new() -> Self {
+        Self {
+            registered: std::time::Instant::now(),
+            ran_silent: false,
+            done: false,
+        }
+    }
+
+    fn due(&mut self, watcher: &FileWatcher) -> bool {
+        if self.done {
+            return false;
+        }
+        if watcher.probe_live() {
+            self.done = true;
+            return true;
+        }
+        let waited = self.registered.elapsed();
+        self.done = waited >= WATCHER_PROBE_LIMIT;
+        if self.done {
+            watcher.remove_probe();
+        }
+        if self.ran_silent || waited < WATCHER_LIVE_LIMIT {
+            return false;
+        }
+        eprintln!("cxpak: file watcher has delivered no event — comparing the index with disk");
+        self.ran_silent = true;
+        true
+    }
+}
+
+/// The changes that separate `index` from the files under `root`, found by
+/// comparing contents. Nothing is parsed.
+fn changes_since_index(index: &CodebaseIndex, root: &Path) -> Vec<FileChange> {
+    use rayon::prelude::*;
+
+    let files = match Scanner::new(root).and_then(|scanner| scanner.scan()) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("cxpak: could not compare the index with disk: {e}");
+            return Vec::new();
+        }
+    };
+    let cap_bytes = crate::index::max_file_bytes();
+    let mut indexed: HashMap<&str, &str> = index
+        .files
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f.content.as_str()))
+        .collect();
+    let scanned: Vec<_> = files
+        .into_iter()
+        .map(|file| {
+            let old = indexed.remove(file.relative_path.as_str());
+            (file, old)
+        })
+        .collect();
+    let mut changes: Vec<FileChange> = scanned
+        .into_par_iter()
+        .filter_map(|(file, old)| {
+            let path = file.absolute_path;
+            match old {
+                Some(old) => match std::fs::read_to_string(&path) {
+                    Ok(new) if new == old => None,
+                    Ok(_) => Some(FileChange::Modified(path)),
+                    Err(_) => Some(FileChange::Removed(path)),
+                },
+                // A file the build could not represent stays out of the index.
+                None => (file.size_bytes <= cap_bytes && std::fs::read_to_string(&path).is_ok())
+                    .then_some(FileChange::Created(path)),
+            }
+        })
+        .collect();
+    changes.extend(
+        indexed
+            .into_keys()
+            .map(|rel| FileChange::Removed(root.join(rel))),
+    );
+    changes
+}
+
 /// Spawn the MCP freshness watcher (Task #18, ADR-0200).
 ///
 /// Owns its lifecycle end to end — it is NOT a verbatim reuse of HTTP `run`'s
@@ -3426,6 +3531,18 @@ pub fn spawn_mcp_watcher(
     path: &Path,
     readiness: SharedReadiness,
     shutdown: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_mcp_watcher_hooked(path, readiness, shutdown, || {}, |_| {})
+}
+
+/// [`spawn_mcp_watcher`], running `before_watch` once the index is queryable
+/// and `after_watch` once the watcher is registered.
+fn spawn_mcp_watcher_hooked(
+    path: &Path,
+    readiness: SharedReadiness,
+    shutdown: Arc<AtomicBool>,
+    before_watch: impl FnOnce() + Send + 'static,
+    after_watch: impl FnOnce(&FileWatcher) + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
@@ -3470,6 +3587,7 @@ pub fn spawn_mcp_watcher(
             }
         }
 
+        before_watch();
         let watcher = match FileWatcher::new(&path) {
             Ok(w) => w,
             Err(e) => {
@@ -3478,15 +3596,27 @@ pub fn spawn_mcp_watcher(
             }
         };
 
+        after_watch(&watcher);
+
         // Bounded + coalesced + windowed debounce: collect_debounced blocks up
         // to 1 s for the first event (keeping shutdown polling responsive at
         // ~1 Hz), then drains in 50 ms slices until the queue has been quiet
         // for 400 ms (capped at 2 s total), and returns a de-duplicated batch.
         // If the bounded channel overflowed, take_overflow() returns true and
         // we fall back to a full rescan rather than trusting a lossy delta.
+        let mut catch_up = CatchUp::new();
         while !shutdown.load(Ordering::Relaxed) {
-            let changes =
-                watcher.collect_debounced(Duration::from_secs(1), Duration::from_millis(400));
+            let mut changes = if catch_up.due(&watcher) {
+                queryable_index_of(&readiness)
+                    .map(|base| changes_since_index(&base, &path))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if changes.is_empty() {
+                changes =
+                    watcher.collect_debounced(Duration::from_secs(1), Duration::from_millis(400));
+            }
 
             if watcher.take_overflow() {
                 eprintln!(
