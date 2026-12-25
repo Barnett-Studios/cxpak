@@ -1203,6 +1203,23 @@ fn catch_up_finds_nothing_in_an_unchanged_repository() {
 }
 
 #[test]
+fn the_probe_is_removed_when_probing_ends() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let watcher = FileWatcher::new(dir.path()).unwrap();
+    let mut catch_up = CatchUp::new();
+    catch_up.registered = std::time::Instant::now()
+        .checked_sub(WATCHER_PROBE_LIMIT)
+        .unwrap();
+
+    catch_up.due(&watcher);
+
+    let probes = std::fs::read_dir(dir.path().join(".cxpak"))
+        .unwrap()
+        .count();
+    assert_eq!(probes, 0);
+}
+
+#[test]
 fn watcher_rescan_message_rebuilds_the_index() {
     let dir = history_repo();
     let cell = readiness_of(IndexReadiness::Building);

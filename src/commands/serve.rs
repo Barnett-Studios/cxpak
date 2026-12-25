@@ -3438,6 +3438,9 @@ impl CatchUp {
         }
         let waited = self.registered.elapsed();
         self.done = waited >= WATCHER_PROBE_LIMIT;
+        if self.done {
+            watcher.remove_probe();
+        }
         if self.ran_silent || waited < WATCHER_LIVE_LIMIT {
             return false;
         }

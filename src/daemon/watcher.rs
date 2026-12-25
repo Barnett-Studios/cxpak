@@ -225,16 +225,32 @@ impl FileWatcher {
     /// writes a probe file under `<root>/.cxpak/` for it to report: a backend
     /// may return from registration before it delivers anything.
     pub(crate) fn probe_live(&self) -> bool {
-        let dir = self.sink.root.join(".cxpak");
-        let probe = dir.join(&self.sink.probe_name);
         let live = self.sink.live.load(Ordering::Acquire);
-        // A probe that cannot be written leaves the watcher reported as not live.
-        let _ = std::fs::remove_file(&probe);
+        self.remove_probe();
         if !live {
-            let _ = std::fs::create_dir(&dir);
-            let _ = std::fs::File::create_new(&probe);
+            let _ = std::fs::create_dir(self.sink.root.join(".cxpak"));
+            // A probe that cannot be written leaves the watcher reported as not live.
+            if let Some(probe) = self.probe_path() {
+                let _ = std::fs::File::create_new(probe);
+            }
         }
         live
+    }
+
+    /// Delete the last probe file, if one is left.
+    pub(crate) fn remove_probe(&self) {
+        if let Some(probe) = self.probe_path() {
+            let _ = std::fs::remove_file(probe);
+        }
+    }
+
+    /// Where the probe goes; `None` unless `<root>/.cxpak` is a directory and
+    /// not a link, which could lead outside the root.
+    fn probe_path(&self) -> Option<PathBuf> {
+        let dir = self.sink.root.join(".cxpak");
+        std::fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir())
+            .then(|| dir.join(&self.sink.probe_name))
     }
 
     /// Returns `true` (and resets the flag to `false`) if at least one
@@ -313,6 +329,12 @@ impl FileWatcher {
         }
 
         seen.into_values().collect()
+    }
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        self.remove_probe();
     }
 }
 
@@ -550,5 +572,31 @@ mod tests {
             Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
         ));
         assert!(watcher.take_overflow());
+    }
+
+    #[test]
+    fn dropping_the_watcher_removes_its_probe() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let watcher = FileWatcher::new(dir.path()).unwrap();
+        watcher.probe_live();
+        drop(watcher);
+        assert_eq!(fs::read_dir(dir.path().join(".cxpak")).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_does_not_follow_a_linked_cxpak_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".cxpak")).unwrap();
+        let watcher = FileWatcher::new(dir.path()).unwrap();
+        watcher.probe_live();
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        let namesake = outside.path().join(&watcher.sink.probe_name);
+        fs::write(&namesake, "not ours").unwrap();
+        watcher.probe_live();
+        drop(watcher);
+        assert_eq!(fs::read_to_string(namesake).unwrap(), "not ours");
     }
 }
