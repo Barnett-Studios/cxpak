@@ -13,6 +13,12 @@ rm -f target/packaged/package/*.crate
 cargo package --no-verify --allow-dirty --target-dir target/packaged
 mkdir "$work/crate" "$work/fixture"
 tar -xzf - -C "$work/crate" --strip-components=1 <target/packaged/package/cxpak-*.crate
+for internal in plans specs; do
+    if [ -e "$work/crate/$internal" ]; then
+        echo "the package contains the working documents in $internal/" >&2
+        exit 1
+    fi
+done
 
 cd "$work/crate"
 cargo build --no-default-features --features lang-markdown,lang-scss \
