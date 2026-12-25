@@ -53,6 +53,9 @@ const NOISE_COMPONENTS: &[&str] = &[
 /// Rate-limit noisy overflow warnings: emit at most once per this many drops.
 const OVERFLOW_WARN_INTERVAL: u64 = 1_000;
 
+/// Distinguishes the probe files of the watchers in one process.
+static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+
 /// Debounced file change events from the file system.
 pub enum FileChange {
     Modified(PathBuf),
@@ -90,9 +93,70 @@ fn is_noise_path(path: &Path) -> bool {
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,
     receiver: mpsc::Receiver<FileChange>,
-    overflow: Arc<AtomicBool>,
-    /// Kept alive so the drop-count Arc is not freed before the watcher stops.
-    _drop_count: Arc<AtomicU64>,
+    sink: Arc<Sink>,
+}
+
+/// What the notify callback writes to.
+struct Sink {
+    tx: mpsc::SyncSender<FileChange>,
+    overflow: AtomicBool,
+    drop_count: AtomicU64,
+    root: PathBuf,
+    probe_name: String,
+    live: AtomicBool,
+}
+
+impl Sink {
+    fn handle(&self, res: notify::Result<Event>) {
+        let Ok(event) = res else {
+            return;
+        };
+        if event.need_rescan() {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+        for path in event.paths {
+            if path
+                .file_name()
+                .is_some_and(|n| n == self.probe_name.as_str())
+            {
+                self.live.store(true, Ordering::Release);
+                continue;
+            }
+            // Relativize against the watch root before the noise check. On strip
+            // failure (path not under root — should not happen for a recursive
+            // watch) keep the event and let classify_changes decide, exactly as
+            // classify_changes does (watch.rs: `let Ok(rel) = … else return false`).
+            if let Ok(rel) = path.strip_prefix(&self.root) {
+                if is_noise_path(rel) {
+                    continue;
+                }
+            }
+            let change = match event.kind {
+                EventKind::Create(_) => FileChange::Created(path),
+                EventKind::Modify(_) => FileChange::Modified(path),
+                EventKind::Remove(_) => FileChange::Removed(path),
+                _ => continue,
+            };
+            match self.tx.try_send(change) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.overflow.store(true, Ordering::Relaxed);
+                    let prev = self.drop_count.fetch_add(1, Ordering::Relaxed);
+                    // Rate-limited warning: emit once every OVERFLOW_WARN_INTERVAL drops.
+                    if prev.is_multiple_of(OVERFLOW_WARN_INTERVAL) {
+                        eprintln!(
+                            "cxpak: watcher channel full — {} event(s) dropped; \
+                             a full rebuild will be triggered",
+                            prev + 1
+                        );
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    // Receiver has been dropped; nothing to do.
+                }
+            }
+        }
+    }
 }
 
 impl FileWatcher {
@@ -114,11 +178,6 @@ impl FileWatcher {
     /// [`CHANNEL_BOUND`] via [`FileWatcher::new`].
     pub fn with_bound(root: &Path, bound: usize) -> Result<Self, Box<dyn std::error::Error>> {
         let (tx, rx) = mpsc::sync_channel(bound);
-        let overflow = Arc::new(AtomicBool::new(false));
-        let drop_count = Arc::new(AtomicU64::new(0));
-
-        let overflow_cb = Arc::clone(&overflow);
-        let drop_count_cb = Arc::clone(&drop_count);
 
         // Owned copy moved into the notify callback. Mirrors classify_changes:
         // the noise pre-filter matches the path RELATIVE to the watch root, so a
@@ -138,62 +197,58 @@ impl FileWatcher {
         // rather than failing the watcher.
         let root_filter = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
-        let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
-            let Ok(event) = res else {
-                return;
-            };
-            for path in event.paths {
-                // Relativize against the watch root before the noise check. On strip
-                // failure (path not under root — should not happen for a recursive
-                // watch) keep the event and let classify_changes decide, exactly as
-                // classify_changes does (watch.rs: `let Ok(rel) = … else return false`).
-                if let Ok(rel) = path.strip_prefix(&root_filter) {
-                    if is_noise_path(rel) {
-                        continue;
-                    }
-                }
-                let change = match event.kind {
-                    EventKind::Create(_) => FileChange::Created(path),
-                    EventKind::Modify(_) => FileChange::Modified(path),
-                    EventKind::Remove(_) => FileChange::Removed(path),
-                    _ => continue,
-                };
-                match tx.try_send(change) {
-                    Ok(()) => {}
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        overflow_cb.store(true, Ordering::Relaxed);
-                        let prev = drop_count_cb.fetch_add(1, Ordering::Relaxed);
-                        // Rate-limited warning: emit once every OVERFLOW_WARN_INTERVAL drops.
-                        if prev.is_multiple_of(OVERFLOW_WARN_INTERVAL) {
-                            eprintln!(
-                                "cxpak: watcher channel full — {} event(s) dropped; \
-                                 a full rebuild will be triggered",
-                                prev + 1
-                            );
-                        }
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        // Receiver has been dropped; nothing to do.
-                    }
-                }
-            }
-        })?;
+        let sink = Arc::new(Sink {
+            tx,
+            overflow: AtomicBool::new(false),
+            drop_count: AtomicU64::new(0),
+            root: root_filter,
+            probe_name: format!(
+                "watch-probe-{}-{}",
+                std::process::id(),
+                NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
+            ),
+            live: AtomicBool::new(false),
+        });
+        let callback = Arc::clone(&sink);
+        let mut watcher = notify::recommended_watcher(move |res| callback.handle(res))?;
 
         watcher.watch(root, RecursiveMode::Recursive)?;
 
         Ok(Self {
             _watcher: watcher,
             receiver: rx,
-            overflow,
-            _drop_count: drop_count,
+            sink,
         })
     }
 
+    /// Whether the backend has delivered an event. Until it has, each call
+    /// writes a probe file under `<root>/.cxpak/` for it to report: a backend
+    /// may return from registration before it delivers anything.
+    pub(crate) fn probe_live(&self) -> bool {
+        let dir = self.sink.root.join(".cxpak");
+        let probe = dir.join(&self.sink.probe_name);
+        let live = self.sink.live.load(Ordering::Acquire);
+        // A probe that cannot be written leaves the watcher reported as not live.
+        let _ = std::fs::remove_file(&probe);
+        if !live {
+            let _ = std::fs::create_dir(&dir);
+            let _ = std::fs::File::create_new(&probe);
+        }
+        live
+    }
+
     /// Returns `true` (and resets the flag to `false`) if at least one
-    /// non-noise event was silently dropped because the channel was full.
+    /// event was dropped, either because the channel was full or because the
+    /// backend asked for a rescan.
     /// The consumer should trigger a full rebuild in this case.
     pub fn take_overflow(&self) -> bool {
-        self.overflow.swap(false, Ordering::AcqRel)
+        self.sink.overflow.swap(false, Ordering::AcqRel)
+    }
+
+    /// Feed `res` through the notify callback, as the backend would.
+    #[cfg(test)]
+    pub(crate) fn inject(&self, res: notify::Result<Event>) {
+        self.sink.handle(res);
     }
 
     /// Receive the next file change event, blocking up to `timeout`.
@@ -485,5 +540,15 @@ mod tests {
             !watcher.take_overflow(),
             "4 000 target/ writes are pre-filtered and must not overflow a 256-slot channel"
         );
+    }
+
+    #[test]
+    fn rescan_message_requests_a_full_rebuild() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let watcher = FileWatcher::new(dir.path()).unwrap();
+        watcher.inject(Ok(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        assert!(watcher.take_overflow());
     }
 }
