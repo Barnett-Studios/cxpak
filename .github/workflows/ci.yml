@@ -153,6 +153,8 @@ jobs:
         run: |
           cargo check --no-default-features --features daemon,lang-rust
           cargo check --no-default-features --features lsp,lang-rust
+      - name: The benchmark harness brings the daemon code it uses
+        run: cargo check --no-default-features --features bench,lang-rust
       - name: The plugin loader, which no default build compiles
         run: |
           cargo test --features plugins --lib plugin::
