@@ -3480,6 +3480,8 @@ fn changes_since_index(index: &CodebaseIndex, root: &Path) -> Vec<FileChange> {
         .filter_map(|(file, old)| {
             let path = file.absolute_path;
             match old {
+                // Reported unread, for the update to drop it from the index.
+                Some(_) if file.size_bytes > cap_bytes => Some(FileChange::Modified(path)),
                 Some(old) => match std::fs::read_to_string(&path) {
                     Ok(new) if new == old => None,
                     Ok(_) => Some(FileChange::Modified(path)),
@@ -6401,6 +6403,34 @@ mod tests {
         );
         drop(cloned);
         assert_eq!(Arc::strong_count(&inner_emb), 2);
+    }
+
+    #[test]
+    fn a_file_grown_past_the_cap_is_reported_once_and_loses_its_edges() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let grown = dir.path().join("src/a.rs");
+        std::fs::write(&grown, "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "use crate::a;\n").unwrap();
+        let mut index = build_index(dir.path()).unwrap();
+        // With an edge in each direction the grown file is a graph node.
+        for (from, to) in [("src/a.rs", "src/b.rs"), ("src/b.rs", "src/a.rs")] {
+            index
+                .graph
+                .add_edge(from, to, crate::index::graph::EdgeType::Import);
+        }
+        let shared: SharedIndex = Arc::new(RwLock::new(Arc::new(index)));
+
+        let lines = crate::index::max_file_bytes() as usize / 6 + 1;
+        std::fs::write(&grown, "// ok\n".repeat(lines)).unwrap();
+        let changes = changes_since_index(&shared.read().unwrap(), dir.path());
+        assert_eq!(changes.len(), 1);
+        let next = process_watcher_changes(&changes, dir.path(), &shared).unwrap();
+
+        assert_eq!(next.total_files, 1);
+        assert!(!next.graph.contains_node("src/a.rs"));
+        assert!(changes_since_index(&next, dir.path()).is_empty());
     }
 
     /// issue #47 memory ceiling: an ignored-only batch must publish nothing
