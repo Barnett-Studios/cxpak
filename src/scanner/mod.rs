@@ -392,7 +392,14 @@ impl Scanner {
 
             let language = detect_language(&absolute_path);
 
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            // A link is read through, so it has its target's size.
+            let target = entry
+                .path_is_symlink()
+                .then(|| std::fs::metadata(&absolute_path).ok())
+                .flatten();
+            let size_bytes = target
+                .or_else(|| entry.metadata().ok())
+                .map_or(0, |m| m.len());
 
             files.push(ScannedFile {
                 relative_path,

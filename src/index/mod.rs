@@ -70,6 +70,19 @@ pub(crate) fn parse_cap(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT)
 }
 
+/// Whether a file of this size is left out of the index, warning when it is.
+pub(crate) fn over_cap(path: &std::path::Path, size_bytes: u64, cap_bytes: u64) -> bool {
+    let over = size_bytes > cap_bytes;
+    if over {
+        eprintln!(
+            "cxpak: warning: skipping {}: {size_bytes} bytes is over the {cap_bytes} byte cap \
+             (raise CXPAK_MAX_FILE_BYTES to index it)",
+            path.display()
+        );
+    }
+    over
+}
+
 /// A scanned file's content, or `None` when it cannot be represented (#40).
 ///
 /// Never returns an empty string for a file that could not be read.
@@ -93,12 +106,7 @@ pub(crate) fn read_indexable(
     size_bytes: u64,
     cap_bytes: u64,
 ) -> Option<String> {
-    if size_bytes > cap_bytes {
-        eprintln!(
-            "cxpak: warning: skipping {}: {size_bytes} bytes is over the {cap_bytes} byte cap \
-             (raise CXPAK_MAX_FILE_BYTES to index it)",
-            path.display()
-        );
+    if over_cap(path, size_bytes, cap_bytes) {
         return None;
     }
     match std::fs::read_to_string(path) {
@@ -802,9 +810,18 @@ impl CodebaseIndex {
         changed: &std::collections::HashSet<String>,
         removed: &std::collections::HashSet<String>,
     ) {
-        let structural =
-            !removed.is_empty() || changed.iter().any(|p| !self.graph.contains_node(p));
-        if structural || self.schema.is_some() {
+        let structural = self.schema.is_some()
+            || !removed.is_empty()
+            || changed.iter().any(|p| !self.graph.contains_node(p))
+            || {
+                let indexed: std::collections::HashSet<&str> = self
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path.as_str())
+                    .collect();
+                changed.iter().any(|p| !indexed.contains(p.as_str()))
+            };
+        if structural {
             self.rebuild_graph();
             return;
         }
@@ -895,7 +912,7 @@ impl CodebaseIndex {
             .filter(|f| !current_paths.contains(&f.relative_path))
             .map(|f| f.relative_path.clone())
             .collect();
-        let removed: std::collections::HashSet<String> = to_remove.iter().cloned().collect();
+        let mut removed: std::collections::HashSet<String> = to_remove.iter().cloned().collect();
         for path in &to_remove {
             self.remove_file(path);
         }
@@ -920,6 +937,15 @@ impl CodebaseIndex {
             };
 
             if needs_update {
+                if over_cap(&file.absolute_path, file.size_bytes, max_file_bytes()) {
+                    let before = self.files.len();
+                    self.remove_file(&file.relative_path);
+                    if self.files.len() < before {
+                        removed.insert(file.relative_path.clone());
+                    }
+                    continue;
+                }
+
                 // Settle-check (cxpak#36 follow-up): `pre_stat` was taken
                 // above, before this read; `settled_read_with` re-stats after
                 // the read and returns `None` if the file changed again in
@@ -2180,6 +2206,47 @@ mod tests {
                 "a same-tick, same-size edit during the read must not be cached"
             );
         }
+    }
+
+    #[test]
+    fn test_incremental_rebuild_drops_file_that_grows_past_cap() {
+        let counter = TokenCounter::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        let fp = dir.path().join("a.rs");
+        std::fs::write(&fp, "fn a() {}").unwrap();
+        let mut file = ScannedFile {
+            relative_path: "a.rs".into(),
+            absolute_path: fp.clone(),
+            language: Some("rust".into()),
+            size_bytes: 9,
+        };
+        let mut index = CodebaseIndex::build(vec![file.clone()], HashMap::new(), &counter);
+        assert_eq!(index.total_files, 1);
+
+        file.size_bytes = max_file_bytes() + 1;
+        std::fs::write(&fp, "// ok\n".repeat(file.size_bytes as usize / 6 + 1)).unwrap();
+        index.incremental_rebuild(&[file], &HashMap::new(), &counter);
+        assert_eq!(index.total_files, 0);
+    }
+
+    #[test]
+    fn test_incremental_rebuild_never_indexed_oversized_file_is_no_removal() {
+        let counter = TokenCounter::new();
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = ScannedFile {
+            relative_path: "big.rs".into(),
+            absolute_path: dir.path().join("big.rs"),
+            language: Some("rust".into()),
+            size_bytes: max_file_bytes() + 1,
+        };
+        let mut index = CodebaseIndex::build(vec![], HashMap::new(), &counter);
+        // Only a full graph rebuild drops this edge.
+        index
+            .graph
+            .add_edge("x.rs", "y.rs", graph::EdgeType::Import);
+
+        index.incremental_rebuild(&[file], &HashMap::new(), &counter);
+        assert!(index.graph.contains_node("x.rs"));
     }
 
     #[test]

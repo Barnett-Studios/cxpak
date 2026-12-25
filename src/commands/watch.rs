@@ -263,6 +263,7 @@ pub(crate) fn apply_incremental_update(
         update_count += 1;
     }
 
+    let cap_bytes = crate::index::max_file_bytes();
     for rel_path in &modified {
         // No `removed.contains(..)` skip here. One debounced batch coalesces to
         // at most one entry per (path, kind), so a delete-then-write inside the
@@ -273,6 +274,13 @@ pub(crate) fn apply_incremental_update(
         // below — the only truth available at apply time: a path still on disk
         // is re-indexed, a path genuinely gone fails to open and stays removed.
         let abs_path = base_path.join(rel_path);
+        let size = std::fs::metadata(&abs_path).map_or(0, |m| m.len());
+        if crate::index::over_cap(&abs_path, size, cap_bytes) {
+            let before = index.files.len();
+            index.remove_file(rel_path);
+            update_count += before - index.files.len();
+            continue;
+        }
         if let Ok(content) = std::fs::read_to_string(&abs_path) {
             let lang_name = crate::scanner::detect_language(Path::new(rel_path));
             let parse_result = lang_name.as_deref().and_then(|ln| {
@@ -439,6 +447,108 @@ mod tests {
         let (modified, removed) = classify_changes(&changes, &base);
         assert!(modified.is_empty());
         assert!(removed.is_empty());
+    }
+
+    fn grow_past_cap(path: &Path) {
+        let lines = crate::index::max_file_bytes() as usize / 6 + 1;
+        std::fs::write(path, "// ok\n".repeat(lines)).unwrap();
+    }
+
+    fn apply_modified(index: &mut CodebaseIndex, base: &Path, rel: &str) -> usize {
+        let modified = HashSet::from([rel.to_string()]);
+        apply_incremental_update(index, base, &modified, &HashSet::new())
+    }
+
+    fn full_build(root: &Path) -> CodebaseIndex {
+        let files = crate::scanner::Scanner::new(root).unwrap().scan().unwrap();
+        CodebaseIndex::build(files, HashMap::new(), &TokenCounter::new())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_over_the_cap_is_left_out_by_build_and_update() {
+        let target = tempfile::TempDir::new().unwrap();
+        grow_past_cap(&target.path().join("big.rs"));
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::os::unix::fs::symlink(target.path().join("big.rs"), dir.path().join("link.rs"))
+            .unwrap();
+
+        let mut index = full_build(dir.path());
+        assert_eq!(index.total_files, 0);
+        assert_eq!(apply_modified(&mut index, dir.path(), "link.rs"), 0);
+        assert_eq!(index.total_files, 0);
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_cap_is_indexed_by_build_and_update() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let cap = crate::index::max_file_bytes() as usize;
+        let mut content = "// ok\n".repeat(cap / 6);
+        content.push_str(&"\n".repeat(cap - content.len()));
+        std::fs::write(dir.path().join("a.rs"), content).unwrap();
+
+        assert_eq!(full_build(dir.path()).total_files, 1);
+        let mut index = make_test_index();
+        assert_eq!(apply_modified(&mut index, dir.path(), "a.rs"), 1);
+        assert_eq!(index.total_files, 2);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_below_the_cap_comes_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.rs");
+        grow_past_cap(&path);
+        let mut index = make_test_index();
+        apply_modified(&mut index, dir.path(), "a.rs");
+        assert_eq!(index.total_files, 1);
+
+        std::fs::write(&path, "fn a() {}").unwrap();
+        assert_eq!(apply_modified(&mut index, dir.path(), "a.rs"), 1);
+        assert_eq!(index.total_files, 2);
+    }
+
+    #[test]
+    fn a_created_file_over_the_cap_stays_out() {
+        let dir = tempfile::TempDir::new().unwrap();
+        grow_past_cap(&dir.path().join("big.rs"));
+
+        let mut index = make_test_index();
+        assert_eq!(apply_modified(&mut index, dir.path(), "big.rs"), 0);
+        assert_eq!(index.total_files, 1);
+    }
+
+    #[test]
+    fn an_indexed_file_that_grows_past_the_cap_leaves() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        let mut index = make_test_index();
+        apply_modified(&mut index, dir.path(), "a.rs");
+        assert_eq!(index.total_files, 2);
+
+        grow_past_cap(&path);
+        assert_eq!(apply_modified(&mut index, dir.path(), "a.rs"), 1);
+        assert_eq!(index.total_files, 1);
+        assert!(!index.term_frequencies.contains_key("a.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cap_is_applied_without_reading_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        let mut index = make_test_index();
+        apply_modified(&mut index, dir.path(), "a.rs");
+
+        grow_past_cap(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        apply_modified(&mut index, dir.path(), "a.rs");
+        assert_eq!(index.total_files, 1);
     }
 
     #[test]
