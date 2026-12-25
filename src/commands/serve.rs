@@ -3450,6 +3450,10 @@ impl CatchUp {
     }
 }
 
+/// Watch roots whose catch-up comparison has started.
+#[cfg(test)]
+static COMPARED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// The changes that separate `index` from the files under `root`, found by
 /// comparing contents. Nothing is parsed.
 fn changes_since_index(index: &CodebaseIndex, root: &Path) -> Vec<FileChange> {
@@ -3607,6 +3611,8 @@ fn spawn_mcp_watcher_hooked(
         let mut catch_up = CatchUp::new();
         while !shutdown.load(Ordering::Relaxed) {
             let mut changes = if catch_up.due(&watcher) {
+                #[cfg(test)]
+                COMPARED.lock().unwrap().push(path.clone());
                 queryable_index_of(&readiness)
                     .map(|base| changes_since_index(&base, &path))
                     .unwrap_or_default()

@@ -1126,14 +1126,25 @@ fn content_of(cell: &SharedReadiness, rel: &str) -> Option<String> {
         .map(|f| f.content.clone())
 }
 
-/// Write `path` until `witness` reports an event for it, giving up where the
-/// backend delivers nothing at all.
-fn write_seen(witness: &FileWatcher, path: &Path, content: &str) {
+/// Write `warm_up` until `witness` reports it. `false` where the backend
+/// delivers nothing at all.
+fn delivers(witness: &FileWatcher, warm_up: &Path) -> bool {
     poll_until(Duration::from_secs(10), || {
-        std::fs::write(path, content).unwrap();
+        std::fs::write(warm_up, "warm up\n").unwrap();
         witness
             .recv_timeout(Duration::from_millis(500))
-            .is_some_and(|c| c.path().file_name() == path.file_name())
+            .is_some_and(|c| c.path().file_name() == warm_up.file_name())
+    })
+}
+
+/// Wait, with a limit, for `witness` to report every one of `names`.
+fn await_reports(witness: &FileWatcher, names: &[&str]) {
+    let mut awaited = names.to_vec();
+    poll_until(Duration::from_secs(10), || {
+        for change in witness.drain() {
+            awaited.retain(|name| !change.path().ends_with(name));
+        }
+        awaited.is_empty()
     });
 }
 
@@ -1143,7 +1154,11 @@ fn write_seen(witness: &FileWatcher, path: &Path, content: &str) {
 fn watcher_catches_up_on_changes_made_before_it_registered() {
     let dir = history_repo();
     let root = dir.path().canonicalize().unwrap();
-    std::fs::write(root.join(".gitignore"), ".cxpak/\nsrc/ignored.rs\n").unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        ".cxpak/\nsrc/ignored.rs\nwarm-up\n",
+    )
+    .unwrap();
     build_index_reported(&root, None).unwrap();
     let cell = readiness_of(IndexReadiness::Building);
     spawn_mcp_index_build(&root, Arc::clone(&cell))
@@ -1162,9 +1177,10 @@ fn watcher_catches_up_on_changes_made_before_it_registered() {
         Arc::clone(&shutdown),
         move || {
             let witness = FileWatcher::new(&edited).unwrap();
+            let live = delivers(&witness, &edited.join("warm-up"));
             let a = edited.join("src/a.rs");
             let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
-            write_seen(&witness, &a, &same_size);
+            std::fs::write(&a, &same_size).unwrap();
             std::fs::File::options()
                 .write(true)
                 .open(&a)
@@ -1173,7 +1189,10 @@ fn watcher_catches_up_on_changes_made_before_it_registered() {
                 .unwrap();
             std::fs::remove_file(edited.join("src/b.rs")).unwrap();
             std::fs::write(edited.join("src/ignored.rs"), "pub fn no() {}\n").unwrap();
-            write_seen(&witness, &edited.join("src/new.rs"), "pub fn new() {}\n");
+            std::fs::write(edited.join("src/new.rs"), "pub fn new() {}\n").unwrap();
+            if live {
+                await_reports(&witness, &["src/a.rs", "src/new.rs"]);
+            }
         },
         |_| {},
     );
@@ -1200,6 +1219,29 @@ fn catch_up_finds_nothing_in_an_unchanged_repository() {
     let (warm, _) = build_index_reported(root, None).unwrap();
 
     assert!(changes_since_index(&warm, root).is_empty());
+}
+
+#[test]
+fn catch_up_keeps_the_published_index_of_an_unchanged_repository() {
+    let dir = history_repo();
+    let root = dir.path().canonicalize().unwrap();
+    build_index_reported(&root, None).unwrap();
+    let cell = readiness_of(IndexReadiness::Building);
+    spawn_mcp_index_build(&root, Arc::clone(&cell))
+        .join()
+        .unwrap();
+    let first = Arc::downgrade(&queryable_index_of(&cell).unwrap());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_mcp_watcher(&root, Arc::clone(&cell), Arc::clone(&shutdown));
+
+    let compared = poll_until(PUBLISH_BOUND, || COMPARED.lock().unwrap().contains(&root));
+    // Joining finishes the loop pass that compared, including any publish.
+    shutdown.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    assert!(compared, "the catch-up must run");
+    let last = Arc::downgrade(&queryable_index_of(&cell).unwrap());
+    assert!(first.ptr_eq(&last), "the published index was replaced");
 }
 
 #[test]
