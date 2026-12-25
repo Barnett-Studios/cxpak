@@ -459,6 +459,56 @@ mod tests {
         apply_incremental_update(index, base, &modified, &HashSet::new())
     }
 
+    fn full_build(root: &Path) -> CodebaseIndex {
+        let files = crate::scanner::Scanner::new(root).unwrap().scan().unwrap();
+        CodebaseIndex::build(files, HashMap::new(), &TokenCounter::new())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_over_the_cap_is_left_out_by_build_and_update() {
+        let target = tempfile::TempDir::new().unwrap();
+        grow_past_cap(&target.path().join("big.rs"));
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        std::os::unix::fs::symlink(target.path().join("big.rs"), dir.path().join("link.rs"))
+            .unwrap();
+
+        let mut index = full_build(dir.path());
+        assert_eq!(index.total_files, 0);
+        assert_eq!(apply_modified(&mut index, dir.path(), "link.rs"), 0);
+        assert_eq!(index.total_files, 0);
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_cap_is_indexed_by_build_and_update() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git2::Repository::init(dir.path()).unwrap();
+        let cap = crate::index::max_file_bytes() as usize;
+        let mut content = "// ok\n".repeat(cap / 6);
+        content.push_str(&"\n".repeat(cap - content.len()));
+        std::fs::write(dir.path().join("a.rs"), content).unwrap();
+
+        assert_eq!(full_build(dir.path()).total_files, 1);
+        let mut index = make_test_index();
+        assert_eq!(apply_modified(&mut index, dir.path(), "a.rs"), 1);
+        assert_eq!(index.total_files, 2);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_below_the_cap_comes_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.rs");
+        grow_past_cap(&path);
+        let mut index = make_test_index();
+        apply_modified(&mut index, dir.path(), "a.rs");
+        assert_eq!(index.total_files, 1);
+
+        std::fs::write(&path, "fn a() {}").unwrap();
+        assert_eq!(apply_modified(&mut index, dir.path(), "a.rs"), 1);
+        assert_eq!(index.total_files, 2);
+    }
+
     #[test]
     fn a_created_file_over_the_cap_stays_out() {
         let dir = tempfile::TempDir::new().unwrap();

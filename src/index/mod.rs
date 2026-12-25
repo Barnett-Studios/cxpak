@@ -810,11 +810,18 @@ impl CodebaseIndex {
         changed: &std::collections::HashSet<String>,
         removed: &std::collections::HashSet<String>,
     ) {
-        let structural = !removed.is_empty()
-            || changed.iter().any(|p| {
-                !self.graph.contains_node(p) || !self.files.iter().any(|f| &f.relative_path == p)
-            });
-        if structural || self.schema.is_some() {
+        let structural = self.schema.is_some()
+            || !removed.is_empty()
+            || changed.iter().any(|p| !self.graph.contains_node(p))
+            || {
+                let indexed: std::collections::HashSet<&str> = self
+                    .files
+                    .iter()
+                    .map(|f| f.relative_path.as_str())
+                    .collect();
+                changed.iter().any(|p| !indexed.contains(p.as_str()))
+            };
+        if structural {
             self.rebuild_graph();
             return;
         }

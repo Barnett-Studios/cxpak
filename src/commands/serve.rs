@@ -6422,10 +6422,11 @@ mod tests {
         }
         let shared: SharedIndex = Arc::new(RwLock::new(Arc::new(index)));
 
-        let lines = crate::index::max_file_bytes() as usize / 6 + 1;
-        std::fs::write(&grown, "// ok\n".repeat(lines)).unwrap();
+        // Not UTF-8: a comparison that read it would report it as removed.
+        let size = crate::index::max_file_bytes() as usize + 1;
+        std::fs::write(&grown, vec![0xff; size]).unwrap();
         let changes = changes_since_index(&shared.read().unwrap(), dir.path());
-        assert_eq!(changes.len(), 1);
+        assert!(matches!(changes[..], [FileChange::Modified(_)]));
         let next = process_watcher_changes(&changes, dir.path(), &shared).unwrap();
 
         assert_eq!(next.total_files, 1);
