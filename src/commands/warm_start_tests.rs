@@ -1328,3 +1328,76 @@ fn derived_ref_save_matches_owned_serialization() {
     assert_eq!(json_of(&loaded.conventions), json_of(&idx.conventions));
     assert_eq!(loaded.base_commit, base);
 }
+
+fn added_file(root: &Path) -> Vec<FileChange> {
+    let path = root.canonicalize().unwrap().join("added.rs");
+    std::fs::write(&path, "pub fn added_by_watcher() {}\n").unwrap();
+    vec![FileChange::Created(path)]
+}
+
+#[test]
+fn watcher_publish_keeps_conventions_refreshed_while_it_applied() {
+    let dir = history_repo();
+    let root = dir.path().canonicalize().unwrap();
+    let (stale, pending, status) = stale_base(&root);
+    let stale_co_changes = json_of(&stale.co_changes);
+    let cell = readiness_of(IndexReadiness::Ready(Arc::new(stale)));
+    let changes = added_file(&root);
+
+    let mut pending = Some(pending);
+    let mut refreshed = None;
+    publish_watcher_batch(&changes, &root, &cell, &mut || {
+        if let Some(pending) = pending.take() {
+            let base = queryable_index_of(&cell).expect("ready");
+            let published =
+                republish_conventions(&cell, &status, base, pending).expect("published");
+            refreshed = Some(json_of(&published.co_changes));
+        }
+    });
+
+    let refreshed = refreshed.expect("the refresh ran inside the publish window");
+    assert_ne!(refreshed, stale_co_changes);
+    assert_eq!(status_of(&status), ConventionsStatus::Fresh);
+    let now = queryable_index_of(&cell).expect("ready");
+    assert!(now.files.iter().any(|f| f.relative_path == "added.rs"));
+    assert_eq!(json_of(&now.co_changes), refreshed);
+}
+
+#[test]
+fn watcher_publish_survives_a_contender_that_wins_every_attempt() {
+    let dir = history_repo();
+    let root = dir.path().canonicalize().unwrap();
+    let (stale, _, _) = stale_base(&root);
+    let base_bytes = stale.total_bytes;
+    let cell = readiness_of(IndexReadiness::ReadyEnriched(Arc::new(stale)));
+    let changes = added_file(&root);
+
+    let mut swaps = 0;
+    publish_watcher_batch(&changes, &root, &cell, &mut || {
+        swaps += 1;
+        let mut next = (*queryable_index_of(&cell).expect("ready")).clone();
+        next.total_bytes += 1000;
+        *cell.write().unwrap() = IndexReadiness::ReadyEnriched(Arc::new(next));
+    });
+
+    assert!(swaps >= 2, "every compare-and-store must have been lost");
+    let now = queryable_index_of(&cell).expect("ready");
+    assert!(now.files.iter().any(|f| f.relative_path == "added.rs"));
+    assert!(now.total_bytes >= base_bytes + swaps * 1000);
+    assert!(matches!(&*cell.read().unwrap(), IndexReadiness::Ready(_)));
+}
+
+#[test]
+fn watcher_publish_does_not_resurrect_a_failed_cell() {
+    let dir = history_repo();
+    let root = dir.path().canonicalize().unwrap();
+    let (stale, _, _) = stale_base(&root);
+    let cell = readiness_of(IndexReadiness::Ready(Arc::new(stale)));
+    let changes = added_file(&root);
+
+    publish_watcher_batch(&changes, &root, &cell, &mut || {
+        *cell.write().unwrap() = IndexReadiness::Failed("boom".into());
+    });
+
+    assert!(matches!(&*cell.read().unwrap(), IndexReadiness::Failed(_)));
+}

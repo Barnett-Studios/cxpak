@@ -3195,17 +3195,7 @@ fn republish_conventions_with(
         mined.clone().apply_to(&mut next);
         let next = Arc::new(next);
         before_swap();
-        let mut guard = match readiness.write() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let unchanged = match &*guard {
-            IndexReadiness::Ready(now) | IndexReadiness::ReadyEnriched(now) => {
-                Arc::ptr_eq(now, cur)
-            }
-            _ => false,
-        };
-        if unchanged {
+        if let Some(mut guard) = lock_if_current(readiness, cur) {
             publish_fresh(&mut guard, &next, enriched);
             eprintln!("cxpak: conventions republished by clone");
             return Some(next);
@@ -3672,30 +3662,70 @@ fn spawn_mcp_watcher_hooked(
                 continue;
             }
 
-            // Publish the exact `Arc` the rebuild swapped into `shared` (already
-            // embeddings-free per ADR-0200). `None` = nothing relevant changed,
-            // so the prior `readiness` cell stands (issue #47 / ADR-0205).
-            //
-            // The base comes from the readiness cell at batch time and the
-            // batch-local mirror is dropped before publishing, so no strong ref
-            // outlives the batch (ADR-0213): the cell stays the single source
-            // of truth and a later in-place republish can take `Arc::get_mut`.
-            // A cell that is not queryable (`Building`/`Failed`) has no base to
-            // edit; the batch is skipped rather than resurrecting a stale one.
-            let Some(base) = queryable_index_of(&readiness) else {
-                continue;
-            };
-            let shared: SharedIndex = Arc::new(RwLock::new(base));
-            let republished = process_watcher_changes(&changes, &path, &shared);
-            drop(shared);
-            if let Some(republished) = republished {
-                match readiness.write() {
-                    Ok(mut g) => *g = IndexReadiness::Ready(republished),
-                    Err(poisoned) => *poisoned.into_inner() = IndexReadiness::Ready(republished),
-                }
-            }
+            publish_watcher_batch(&changes, &path, &readiness, &mut || {});
         }
     })
+}
+
+/// Apply one watcher batch to the cell's index and publish the result as
+/// `Ready`, never over an index other than the one it was applied to.
+/// `before_swap` runs after each attempt's apply and before its
+/// compare-and-store. After the last lost race the batch is applied under the
+/// write lock. A cell that is not queryable is left alone.
+fn publish_watcher_batch(
+    changes: &[FileChange],
+    path: &Path,
+    readiness: &SharedReadiness,
+    before_swap: &mut dyn FnMut(),
+) {
+    const ATTEMPTS: usize = 3;
+    let apply = |base: &Arc<CodebaseIndex>| {
+        let shared: SharedIndex = Arc::new(RwLock::new(Arc::clone(base)));
+        process_watcher_changes(changes, path, &shared)
+    };
+    for _ in 0..ATTEMPTS {
+        let Some(base) = queryable_index_of(readiness) else {
+            return;
+        };
+        let Some(next) = apply(&base) else {
+            return;
+        };
+        before_swap();
+        if let Some(mut guard) = lock_if_current(readiness, &base) {
+            *guard = IndexReadiness::Ready(next);
+            return;
+        }
+    }
+    let mut guard = match readiness.write() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let next = match &*guard {
+        IndexReadiness::Ready(cur) | IndexReadiness::ReadyEnriched(cur) => apply(cur),
+        _ => None,
+    };
+    if let Some(next) = next {
+        *guard = IndexReadiness::Ready(next);
+    }
+}
+
+/// The cell's write guard, if the cell still holds exactly `base`.
+fn lock_if_current<'a>(
+    readiness: &'a SharedReadiness,
+    base: &Arc<CodebaseIndex>,
+) -> Option<std::sync::RwLockWriteGuard<'a, IndexReadiness>> {
+    let guard = match readiness.write() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match &*guard {
+        IndexReadiness::Ready(now) | IndexReadiness::ReadyEnriched(now)
+            if Arc::ptr_eq(now, base) =>
+        {
+            Some(guard)
+        }
+        _ => None,
+    }
 }
 
 /// Snapshot the base index if the background build has finished, else return the
